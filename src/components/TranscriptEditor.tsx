@@ -177,7 +177,7 @@ export const TranscriptEditor: React.FC<TranscriptEditorProps> = ({
           disabled={segments.length === 0}
           className="liquid-glass-primary px-4 py-1.5 rounded-full text-[11.5px] font-semibold text-white disabled:opacity-40 whitespace-nowrap"
         >
-          Apply to Timeline
+          Rebuild Timeline Captions
         </button>
       </div>
 

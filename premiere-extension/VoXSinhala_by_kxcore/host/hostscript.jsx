@@ -6,6 +6,8 @@
 
 if (typeof JSON === "undefined") {
   JSON = {};
+}
+if (typeof JSON.stringify !== "function") {
   JSON.stringify = function (obj) {
     var t = typeof obj;
     if (t !== "object" || obj === null) {
@@ -28,6 +30,11 @@ if (typeof JSON === "undefined") {
       }
     }
     return (arr ? "[" : "{") + String(json) + (arr ? "]" : "}");
+  };
+}
+if (typeof JSON.parse !== "function") {
+  JSON.parse = function (str) {
+    return eval("(" + str + ")");
   };
 }
 
@@ -282,6 +289,8 @@ function voxGetSequenceContext(sourceMode) {
         projectName: projectName,
         sequenceName: seq.name,
         fps: fps,
+        frameWidth: Number(seq.frameSizeHorizontal) || 1920,
+        frameHeight: Number(seq.frameSizeVertical) || 1080,
         selectedCount: rawSelected.length,
         clipName: primary.clipName,
         mediaPath: primary.mediaPath,
@@ -417,6 +426,8 @@ function voxGetSequenceContext(sourceMode) {
       projectName: projectName,
       sequenceName: seq.name,
       fps: fps,
+      frameWidth: Number(seq.frameSizeHorizontal) || 1920,
+      frameHeight: Number(seq.frameSizeVertical) || 1080,
       rangeInSeconds: seqIn,
       rangeOutSeconds: seqOut,
       durationSeconds: Math.max(0.1, seqOut - seqIn),
@@ -433,6 +444,39 @@ function voxGetSequenceContext(sourceMode) {
 }
 
 /**
+ * Returns active sequence display geometry (width, height, fps) for 1:1 PNG overlay rendering.
+ */
+function voxGetSequenceDisplayInfo() {
+  try {
+    if (!app.project || !app.project.activeSequence) {
+      return JSON.stringify({
+        ok: false,
+        frameWidth: 1920,
+        frameHeight: 1080,
+        fps: 25,
+        error: "No active sequence open in Premiere Pro."
+      });
+    }
+    var seq = app.project.activeSequence;
+    var fps = 25;
+    if (seq.timebase) {
+      var tb = parseFloat(seq.timebase);
+      if (tb > 0) fps = Math.round((VOX_TICKS_PER_SEC / tb) * 100) / 100;
+    }
+    return JSON.stringify({
+      ok: true,
+      sequenceName: seq.name,
+      frameWidth: Number(seq.frameSizeHorizontal) || 1920,
+      frameHeight: Number(seq.frameSizeVertical) || 1080,
+      fps: fps,
+      videoTrackCount: seq.videoTracks ? seq.videoTracks.numTracks : 0
+    });
+  } catch (err) {
+    return JSON.stringify({ ok: false, frameWidth: 1920, frameHeight: 1080, fps: 25, error: String(err) });
+  }
+}
+
+/**
  * Finds or creates a dedicated bin for VoXSinhala caption imports.
  */
 function voxGetOrCreateBin(binName) {
@@ -444,6 +488,414 @@ function voxGetOrCreateBin(binName) {
     }
   }
   return root.createBin(binName);
+}
+
+function voxFindBin(binName) {
+  var root = app.project.rootItem;
+  for (var i = 0; i < root.children.numItems; i++) {
+    var item = root.children[i];
+    if (item.type === ProjectItemType.BIN && item.name === binName) {
+      return item;
+    }
+  }
+  return null;
+}
+
+function voxIsVoxCaptionTrackItem(clip) {
+  if (!clip) return false;
+  try {
+    if (clip.name && clip.name.indexOf("VOXCAP_") === 0) return true;
+    if (clip.projectItem && clip.projectItem.getMediaPath) {
+      var p = (clip.projectItem.getMediaPath() || "").toLowerCase();
+      if (p.indexOf("voxcap_") !== -1) return true;
+    }
+  } catch (e) {}
+  return false;
+}
+
+function voxRemoveExistingCaptionClips(seq) {
+  var removedCount = 0;
+  var lastTrackIdx = -1;
+  if (!seq || !seq.videoTracks) return { removed: 0, trackIndex: -1 };
+
+  for (var t = 0; t < seq.videoTracks.numTracks; t++) {
+    var track = seq.videoTracks[t];
+    if (!track || !track.clips) continue;
+    for (var c = track.clips.numItems - 1; c >= 0; c--) {
+      var clip = track.clips[c];
+      if (voxIsVoxCaptionTrackItem(clip)) {
+        lastTrackIdx = t;
+        try {
+          clip.remove(false, false);
+          removedCount++;
+        } catch (e) {}
+      }
+    }
+  }
+  return { removed: removedCount, trackIndex: lastTrackIdx };
+}
+
+function voxResetCaptionBin(binName) {
+  var existing = voxFindBin(binName);
+  if (existing && typeof existing.deleteBin === "function") {
+    try {
+      existing.deleteBin();
+    } catch (e) {}
+  }
+  return voxGetOrCreateBin(binName);
+}
+
+function voxEnsureCaptionVideoTrack(seq, preferredTrackIndex) {
+  if (!seq || !seq.videoTracks) return { track: null, trackIndex: -1 };
+
+  if (preferredTrackIndex >= 0 && preferredTrackIndex < seq.videoTracks.numTracks) {
+    return { track: seq.videoTracks[preferredTrackIndex], trackIndex: preferredTrackIndex };
+  }
+
+  // Prefer an empty video track above V1 if one already exists
+  for (var t = 1; t < seq.videoTracks.numTracks; t++) {
+    if (seq.videoTracks[t] && seq.videoTracks[t].clips && seq.videoTracks[t].clips.numItems === 0) {
+      return { track: seq.videoTracks[t], trackIndex: t };
+    }
+  }
+
+  // Otherwise try adding a dedicated top video track via QE DOM so existing video on V1 is untouched
+  try {
+    if (typeof app.enableQE === "function") {
+      app.enableQE();
+      if (typeof qe !== "undefined" && qe.project && typeof qe.project.getActiveSequence === "function") {
+        var qeSeq = qe.project.getActiveSequence();
+        if (qeSeq && typeof qeSeq.addTracks === "function") {
+          qeSeq.addTracks(1, seq.videoTracks.numTracks, 0, 0);
+          seq = app.project.activeSequence;
+          var newIdx = seq.videoTracks.numTracks - 1;
+          return { track: seq.videoTracks[newIdx], trackIndex: newIdx };
+        }
+      }
+    }
+  } catch (qeErr) {}
+
+  var fallbackIdx = Math.max(0, seq.videoTracks.numTracks - 1);
+  return { track: seq.videoTracks[fallbackIdx], trackIndex: fallbackIdx };
+}
+
+function voxSetComponentKey(prop, sec, value) {
+  if (!prop) return;
+  try {
+    if (typeof prop.setTimeVarying === "function") {
+      prop.setTimeVarying(true);
+    }
+    var kt = new Time();
+    kt.seconds = sec;
+    if (typeof prop.addKey === "function") {
+      prop.addKey(kt);
+    }
+    if (typeof prop.setValueAtKey === "function") {
+      prop.setValueAtKey(kt, value, true);
+    }
+    if (typeof prop.setInterpolationTypeAtKey === "function") {
+      try {
+        prop.setInterpolationTypeAtKey(kt, 5, true);
+      } catch (eInt) {}
+    }
+  } catch (e) {}
+}
+
+function voxApplyClipMotionKeyframes(trackItem, clipSpec) {
+  if (!trackItem || !trackItem.components) return;
+  var style = clipSpec.animationStyle || "none";
+  if (style === "none") return;
+
+  var speed = Math.max(0.25, Math.min(3.0, Number(clipSpec.animationSpeed) || 1.0));
+  var startSec = Number(clipSpec.startSeconds) || 0;
+  var endSec = Math.max(startSec + 0.12, Number(clipSpec.endSeconds) || (startSec + 1.0));
+  var dur = endSec - startSec;
+  var anchorY = typeof clipSpec.anchorY === "number" ? clipSpec.anchorY : 0.84;
+
+  var motionComp = null;
+  var opacityComp = null;
+
+  for (var i = 0; i < trackItem.components.numItems; i++) {
+    var comp = trackItem.components[i];
+    if (!comp) continue;
+    if (comp.matchName === "ADBE Motion" || comp.displayName === "Motion") {
+      motionComp = comp;
+    } else if (comp.matchName === "ADBE Opacity" || comp.displayName === "Opacity") {
+      opacityComp = comp;
+    }
+  }
+
+  var posProp = null;
+  var scaleProp = null;
+  var anchorProp = null;
+  var opacityProp = null;
+
+  if (motionComp && motionComp.properties) {
+    for (var p = 0; p < motionComp.properties.numItems; p++) {
+      var mProp = motionComp.properties[p];
+      if (!mProp) continue;
+      if (mProp.displayName === "Position") posProp = mProp;
+      else if (mProp.displayName === "Scale") scaleProp = mProp;
+      else if (mProp.displayName === "Anchor Point") anchorProp = mProp;
+    }
+  }
+
+  if (opacityComp && opacityComp.properties) {
+    for (var op = 0; op < opacityComp.properties.numItems; op++) {
+      var oProp = opacityComp.properties[op];
+      if (oProp && oProp.displayName === "Opacity") {
+        opacityProp = oProp;
+        break;
+      }
+    }
+  }
+
+  if (style === "pop") {
+    try {
+      if (anchorProp) anchorProp.setValue([0.5, anchorY], true);
+      if (posProp) posProp.setValue([0.5, anchorY], true);
+    } catch (eAnc) {}
+    if (scaleProp) {
+      var peakT = startSec + Math.min(dur * 0.42, 0.11 / speed);
+      var settleT = startSec + Math.min(dur * 0.82, 0.22 / speed);
+      voxSetComponentKey(scaleProp, startSec, 72);
+      voxSetComponentKey(scaleProp, peakT, 113);
+      voxSetComponentKey(scaleProp, settleT, 100);
+    }
+    if (opacityProp) {
+      var opInT = startSec + Math.min(dur * 0.3, 0.08 / speed);
+      voxSetComponentKey(opacityProp, startSec, 0);
+      voxSetComponentKey(opacityProp, opInT, 100);
+    }
+  } else if (style === "slide") {
+    try {
+      if (anchorProp) anchorProp.setValue([0.5, anchorY], true);
+    } catch (eAnc2) {}
+    if (posProp) {
+      var slideEndT = startSec + Math.min(dur * 0.65, 0.22 / speed);
+      voxSetComponentKey(posProp, startSec, [0.5, Math.min(0.96, anchorY + 0.045)]);
+      voxSetComponentKey(posProp, slideEndT, [0.5, anchorY]);
+    }
+    if (opacityProp) {
+      var slideOpT = startSec + Math.min(dur * 0.45, 0.14 / speed);
+      voxSetComponentKey(opacityProp, startSec, 0);
+      voxSetComponentKey(opacityProp, slideOpT, 100);
+    }
+  } else if (style === "fade") {
+    if (opacityProp) {
+      var fadeInT = startSec + Math.min(dur * 0.35, 0.18 / speed);
+      var fadeOutStartT = Math.max(fadeInT + 0.02, endSec - Math.min(dur * 0.28, 0.14 / speed));
+      voxSetComponentKey(opacityProp, startSec, 0);
+      voxSetComponentKey(opacityProp, fadeInT, 100);
+      voxSetComponentKey(opacityProp, fadeOutStartT, 100);
+      voxSetComponentKey(opacityProp, endSec, 0);
+    }
+  } else if (style === "glow-highlight") {
+    try {
+      if (anchorProp) anchorProp.setValue([0.5, anchorY], true);
+      if (posProp) posProp.setValue([0.5, anchorY], true);
+    } catch (eAnc3) {}
+    if (scaleProp) {
+      var gMidT = startSec + Math.min(dur * 0.45, 0.10 / speed);
+      var gEndT = startSec + Math.min(dur * 0.85, 0.18 / speed);
+      voxSetComponentKey(scaleProp, startSec, 92);
+      voxSetComponentKey(scaleProp, gMidT, 103);
+      voxSetComponentKey(scaleProp, gEndT, 100);
+    }
+    if (opacityProp) {
+      var gOpT = startSec + Math.min(dur * 0.35, 0.08 / speed);
+      voxSetComponentKey(opacityProp, startSec, 35);
+      voxSetComponentKey(opacityProp, gOpT, 100);
+    }
+  }
+}
+
+function voxFindPlacedTrackItem(track, projItem, startSec) {
+  if (!track || !track.clips) return null;
+  var targetPath = "";
+  try {
+    targetPath = (projItem && projItem.getMediaPath) ? (projItem.getMediaPath() || "").toLowerCase() : "";
+  } catch (e) {}
+
+  for (var i = track.clips.numItems - 1; i >= 0; i--) {
+    var c = track.clips[i];
+    if (!c) continue;
+    var cs = voxTicksOrTimeToSeconds(c.start);
+    if (!isNaN(cs) && Math.abs(cs - startSec) < 0.03) {
+      if (c.projectItem && projItem) {
+        if (c.projectItem.nodeId && projItem.nodeId && c.projectItem.nodeId === projItem.nodeId) {
+          return c;
+        }
+        try {
+          if (c.projectItem.getMediaPath && c.projectItem.getMediaPath().toLowerCase() === targetPath) {
+            return c;
+          }
+        } catch (e2) {}
+      }
+      return c;
+    }
+  }
+  return null;
+}
+
+/**
+ * Clears all previously placed VoXSinhala graphic caption clips from the active sequence.
+ */
+function voxClearAnimatedCaptions() {
+  try {
+    if (!app.project || !app.project.activeSequence) {
+      return JSON.stringify({ ok: false, error: "No active sequence open in Premiere Pro." });
+    }
+    var seq = app.project.activeSequence;
+    var res = voxRemoveExistingCaptionClips(seq);
+    voxResetCaptionBin("VoXSinhala_Captions");
+    try {
+      var pos = seq.getPlayerPosition();
+      if (pos) seq.setPlayerPosition(pos.ticks);
+    } catch (eRef) {}
+    return JSON.stringify({ ok: true, removedCount: res.removed });
+  } catch (err) {
+    return JSON.stringify({ ok: false, error: String(err) });
+  }
+}
+
+/**
+ * Real-time all-in-one timeline caption builder & updater:
+ * Cleans old VOXCAP_ clips, ensures a dedicated Video Track, batch-imports the newly rendered
+ * transparent RGBA caption PNGs, places them chronologically with exact durations,
+ * applies native Motion/Opacity keyframes, and forces Program Monitor refresh.
+ */
+function voxSyncAnimatedCaptions(clipsJson) {
+  try {
+    if (!app.project || !app.project.activeSequence) {
+      return JSON.stringify({
+        ok: false,
+        error: "No active sequence open in Premiere Pro."
+      });
+    }
+
+    var clips = JSON.parse(clipsJson);
+    var seq = app.project.activeSequence;
+
+    var prevCleanup = voxRemoveExistingCaptionClips(seq);
+    var bin = voxResetCaptionBin("VoXSinhala_Captions");
+
+    if (!clips || clips.length === 0) {
+      try {
+        var emptyPos = seq.getPlayerPosition();
+        if (emptyPos) seq.setPlayerPosition(emptyPos.ticks);
+      } catch (e0) {}
+      return JSON.stringify({
+        ok: true,
+        placedCount: 0,
+        removedCount: prevCleanup.removed,
+        sequenceName: seq.name,
+        note: "Cleared VoXSinhala caption track."
+      });
+    }
+
+    var trackInfo = voxEnsureCaptionVideoTrack(seq, prevCleanup.trackIndex);
+    seq = app.project.activeSequence;
+    var targetTrack = trackInfo.track;
+    if (!targetTrack) {
+      return JSON.stringify({
+        ok: false,
+        error: "Could not locate or create a dedicated Video Track for captions."
+      });
+    }
+
+    // Batch import all PNG frames at once
+    var importPaths = [];
+    for (var i = 0; i < clips.length; i++) {
+      if (clips[i] && clips[i].pngPath) {
+        importPaths.push(clips[i].pngPath);
+      }
+    }
+    if (importPaths.length === 0) {
+      return JSON.stringify({ ok: false, error: "No rendered caption frames provided." });
+    }
+
+    var imported = app.project.importFiles(importPaths, true, bin, false);
+    if (!imported) {
+      return JSON.stringify({ ok: false, error: "Premiere Pro failed to import rendered caption PNGs." });
+    }
+
+    // Index imported items by lowercased path and name
+    var itemByPath = {};
+    var itemByName = {};
+    for (var b = 0; b < bin.children.numItems; b++) {
+      var child = bin.children[b];
+      if (!child) continue;
+      if (child.name) {
+        itemByName[child.name.toLowerCase()] = child;
+      }
+      try {
+        if (child.getMediaPath) {
+          var mp = child.getMediaPath();
+          if (mp) itemByPath[mp.toLowerCase()] = child;
+        }
+      } catch (ePath) {}
+    }
+
+    // Ensure chronological placement so trimming trackItem.end never collides with the next frame
+    clips.sort(function (a, b) {
+      return (Number(a.startSeconds) || 0) - (Number(b.startSeconds) || 0);
+    });
+
+    var placedCount = 0;
+    for (var k = 0; k < clips.length; k++) {
+      var spec = clips[k];
+      var pKey = String(spec.pngPath || "").toLowerCase();
+      var projItem = itemByPath[pKey];
+      if (!projItem) {
+        var baseName = String(spec.pngPath || "").split(/[\\/]/).pop().toLowerCase();
+        projItem = itemByName[baseName] || itemByName[String(spec.id || "").toLowerCase()];
+      }
+      if (!projItem) continue;
+
+      var startSec = Math.max(0, Number(spec.startSeconds) || 0);
+      var endSec = Math.max(startSec + 0.08, Number(spec.endSeconds) || (startSec + 1.0));
+
+      targetTrack.overwriteClip(projItem, startSec);
+
+      var placedItem = voxFindPlacedTrackItem(targetTrack, projItem, startSec);
+      if (placedItem) {
+        var endTime = new Time();
+        endTime.seconds = endSec;
+        try {
+          placedItem.end = endTime;
+        } catch (eEnd) {}
+        try {
+          placedItem.name = spec.id || ("VOXCAP_" + (k + 1));
+        } catch (eName) {}
+        voxApplyClipMotionKeyframes(placedItem, spec);
+        placedCount++;
+      }
+    }
+
+    // Refresh Program Monitor frame immediately
+    try {
+      var curPos = seq.getPlayerPosition();
+      if (curPos) {
+        seq.setPlayerPosition(curPos.ticks);
+      }
+    } catch (eRefresh) {}
+
+    return JSON.stringify({
+      ok: true,
+      placedCount: placedCount,
+      removedCount: prevCleanup.removed,
+      trackIndex: trackInfo.trackIndex,
+      trackName: targetTrack.name || ("V" + (trackInfo.trackIndex + 1)),
+      sequenceName: seq.name,
+      note: "Synced " + placedCount + " animated caption clip(s) to " + (targetTrack.name || ("V" + (trackInfo.trackIndex + 1))) + "."
+    });
+  } catch (err) {
+    return JSON.stringify({
+      ok: false,
+      error: "Failed to sync animated captions: " + String(err)
+    });
+  }
 }
 
 /**

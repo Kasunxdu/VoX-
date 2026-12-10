@@ -36,6 +36,74 @@
     }
   };
 
+  var DEFAULT_RAW_SAMPLES_BY_LANG = {
+    si: [
+      {
+        id: "raw-1",
+        start: 0.4,
+        end: 3.1,
+        speaker: "කථික 1",
+        text: "සුභ උදෑසනක් යාළුවනේ, අද අපි VoXසිංහල ගැන කතා කරමු."
+      },
+      {
+        id: "raw-2",
+        start: 3.25,
+        end: 6.4,
+        speaker: "කථික 1",
+        text: "වීඩියෝ සංස්කරණය කරන විට ඉතාම වේගයෙන් කැප්ෂන් හදාගන්න පුළුවන්."
+      }
+    ],
+    en: [
+      {
+        id: "raw-1",
+        start: 0.4,
+        end: 3.1,
+        speaker: "Speaker 1",
+        text: "Welcome back everyone, today we are testing VoXSinhala captions."
+      },
+      {
+        id: "raw-2",
+        start: 3.25,
+        end: 6.4,
+        speaker: "Speaker 1",
+        text: "Every slider updates your Premiere Pro timeline in real time."
+      }
+    ],
+    ta: [
+      {
+        id: "raw-1",
+        start: 0.4,
+        end: 3.1,
+        speaker: "பேச்சாளர் 1",
+        text: "வணக்கம் நண்பர்களே, இன்று நாம் VoXසිංහල பற்றிப் பேசலாம்."
+      },
+      {
+        id: "raw-2",
+        start: 3.25,
+        end: 6.4,
+        speaker: "பேச்சாளர் 1",
+        text: "இப்போது உங்கள் Premiere Pro திரையில் நேரடியாக வசனங்களைப் பார்க்கலாம்."
+      }
+    ]
+  };
+
+  function cloneSegmentList(list) {
+    return (list || []).map(function (s, idx) {
+      return {
+        id: s.id || ("seg-" + (idx + 1)),
+        start: Number(s.start) || 0,
+        end: Number(s.end) || 0.5,
+        speaker: s.speaker || "",
+        text: String(s.text || ""),
+        words: Array.isArray(s.words)
+          ? s.words.map(function (w) {
+              return { word: w.word, start: Number(w.start) || 0, end: Number(w.end) || 0 };
+            })
+          : []
+      };
+    });
+  }
+
   var state = {
     language: "si",
     sourceMode: "selected_clips",
@@ -44,26 +112,35 @@
       timingOffset: 0
     }),
     cleanFillers: true,
+    liveTimelineSync: true,
+    syncSrtTrack: false,
+    hasTranscribed: false,
+    hasTimelineCaptions: false,
     customPresets: [],
     lastPremiereCtx: null,
     localFontMap: {},
-    segments: [
-      {
-        id: "seg-1",
-        start: 0.4,
-        end: 2.8,
-        speaker: "කථික 1",
-        text: "සුභ උදෑසනක් යාළුවනේ, අද අපි VoXසිංහල ගැන කතා කරමු."
-      },
-      {
-        id: "seg-2",
-        start: 2.95,
-        end: 5.6,
-        speaker: "කථික 1",
-        text: "වීඩියෝ සංස්කරණය කරන විට ඉතාම වේගයෙන් කැප්ෂන් හදාගන්න පුළුවන්."
-      }
-    ]
+    rawSegments: cloneSegmentList(DEFAULT_RAW_SAMPLES_BY_LANG.si),
+    segments: []
   };
+
+  var syncDebounceTimer = null;
+  var isSyncingTimeline = false;
+  var pendingResync = false;
+
+  function rechunkSegments() {
+    if (window.VoxGeminiService && typeof window.VoxGeminiService.chunkSegmentsByWordsPerGroup === "function") {
+      state.segments = window.VoxGeminiService.chunkSegmentsByWordsPerGroup(
+        state.rawSegments,
+        state.settings.wordsPerGroup,
+        state.language,
+        state.cleanFillers
+      );
+    } else {
+      state.segments = cloneSegmentList(state.rawSegments);
+    }
+  }
+
+  rechunkSegments();
 
   function el(id) {
     return document.getElementById(id);
@@ -108,6 +185,182 @@
     if (barEl && typeof progressPercent === "number") {
       barEl.style.width = Math.max(0, Math.min(100, progressPercent)) + "%";
     }
+  }
+
+  function escapeForExtendScriptString(str) {
+    return String(str || "")
+      .replace(/\\/g, "\\\\")
+      .replace(/"/g, '\\"')
+      .replace(/\r/g, "\\r")
+      .replace(/\n/g, "\\n");
+  }
+
+  function attachOptionalSrtTrack(callback) {
+    if (!fs || !path || !os) {
+      if (typeof callback === "function") callback();
+      return;
+    }
+    try {
+      var tempDir = path.join(os.tmpdir(), "VoXSinhala_by_kxcore");
+      if (!fs.existsSync(tempDir)) fs.mkdirSync(tempDir, { recursive: true });
+      var srtPath = path.join(tempDir, "VoXSinhala_Captions_" + Date.now() + ".srt");
+      fs.writeFileSync(srtPath, "\uFEFF" + buildSrtContent(), "utf8");
+
+      var escapedPath = escapeForExtendScriptString(srtPath);
+      var styleJson = escapeForExtendScriptString(JSON.stringify(state.settings));
+      csInterface.evalScript('voxApplyCaptionsToTimeline("' + escapedPath + '", 0, "' + styleJson + '")', function () {
+        if (typeof callback === "function") callback();
+      });
+    } catch (e) {
+      if (typeof callback === "function") callback();
+    }
+  }
+
+  /**
+   * Renders sequence-matched transparent PNG caption overlays (including word-level states)
+   * and pushes them + native Motion/Opacity keyframes onto a dedicated Premiere Video Track
+   * so edits appear immediately in the Program Monitor with zero duplicate clips.
+   */
+  function syncAnimatedCaptionsToPremiere(isManualRebuild) {
+    if (state.segments.length === 0) {
+      if (isManualRebuild) {
+        setStatus("Generate or add caption lines first.", 0, true);
+      }
+      return;
+    }
+
+    if (!window.__adobe_cep__) {
+      if (isManualRebuild) {
+        setStatus(
+          "Prepared " + state.segments.length + " strict " + state.settings.wordsPerGroup +
+          "-word caption chunk(s). Open inside Premiere Pro to sync V-Track & Program Monitor.",
+          100,
+          false
+        );
+      }
+      return;
+    }
+
+    if (!window.VoxCaptionRenderer) {
+      setStatus("Caption renderer script not loaded.", 0, true);
+      return;
+    }
+
+    if (isSyncingTimeline) {
+      pendingResync = true;
+      return;
+    }
+
+    isSyncingTimeline = true;
+    if (isManualRebuild) {
+      setStatus("Rendering animated captions for Premiere Pro Program Monitor...", 85, false);
+    }
+
+    csInterface.evalScript("voxGetSequenceDisplayInfo()", function (infoRaw) {
+      var info;
+      try {
+        info = JSON.parse(infoRaw);
+      } catch (e) {
+        info = { ok: false, error: "Could not read sequence geometry." };
+      }
+
+      if (!info || !info.ok) {
+        isSyncingTimeline = false;
+        if (isManualRebuild) {
+          setStatus((info && info.error) || "Open an active sequence in Premiere Pro first.", 0, true);
+        }
+        if (pendingResync) {
+          pendingResync = false;
+          syncAnimatedCaptionsToPremiere(false);
+        }
+        return;
+      }
+
+      try {
+        var renderRes = window.VoxCaptionRenderer.renderTimelineCaptionClips({
+          segments: state.segments,
+          settings: state.settings,
+          language: state.language,
+          presetId: state.selectedPresetId,
+          cleanFillers: state.cleanFillers,
+          seqWidth: info.frameWidth,
+          seqHeight: info.frameHeight
+        });
+
+        var escapedClipsJson = escapeForExtendScriptString(JSON.stringify(renderRes.clips));
+        csInterface.evalScript('voxSyncAnimatedCaptions("' + escapedClipsJson + '")', function (resRaw) {
+          try {
+            var res = JSON.parse(resRaw);
+            if (res && res.ok) {
+              state.hasTimelineCaptions = true;
+              var doneMsg = res.note || ("Synced " + (res.placedCount || 0) + " caption frame(s) to Program Monitor.");
+              if (state.syncSrtTrack && isManualRebuild) {
+                attachOptionalSrtTrack(function () {
+                  setStatus(doneMsg + " (+ Native .SRT track attached)", 100, false);
+                });
+              } else {
+                setStatus(doneMsg, 100, false);
+              }
+            } else {
+              setStatus((res && res.error) || "Could not sync animated captions to timeline.", 0, true);
+            }
+          } catch (parseErr) {
+            setStatus("Timeline sync response error.", 0, true);
+          } finally {
+            isSyncingTimeline = false;
+            if (pendingResync) {
+              pendingResync = false;
+              syncAnimatedCaptionsToPremiere(false);
+            }
+          }
+        });
+      } catch (renderErr) {
+        isSyncingTimeline = false;
+        setStatus("Caption frame render failed: " + renderErr.message, 0, true);
+        if (pendingResync) {
+          pendingResync = false;
+          syncAnimatedCaptionsToPremiere(false);
+        }
+      }
+    });
+  }
+
+  function scheduleLiveTimelineSync(delayMs) {
+    if (!state.liveTimelineSync || !state.hasTimelineCaptions) return;
+    if (!window.__adobe_cep__ || state.segments.length === 0) return;
+
+    if (syncDebounceTimer) {
+      clearTimeout(syncDebounceTimer);
+    }
+    syncDebounceTimer = setTimeout(function () {
+      syncDebounceTimer = null;
+      syncAnimatedCaptionsToPremiere(false);
+    }, typeof delayMs === "number" ? delayMs : 240);
+  }
+
+  function clearAnimatedCaptionsFromPremiere() {
+    if (syncDebounceTimer) {
+      clearTimeout(syncDebounceTimer);
+      syncDebounceTimer = null;
+    }
+    if (!window.__adobe_cep__) {
+      state.hasTimelineCaptions = false;
+      setStatus("Caption track state reset (open in Premiere Pro to clear timeline clips).", 0, false);
+      return;
+    }
+    csInterface.evalScript("voxClearAnimatedCaptions()", function (raw) {
+      try {
+        var res = JSON.parse(raw);
+        if (res && res.ok) {
+          state.hasTimelineCaptions = false;
+          setStatus("Cleared " + (res.removedCount || 0) + " VoXSinhala caption clip(s) from sequence.", 0, false);
+        } else {
+          setStatus((res && res.error) || "Failed to clear caption track.", 0, true);
+        }
+      } catch (e) {
+        setStatus("Error clearing Premiere Pro caption track.", 0, true);
+      }
+    });
   }
 
   function populateModelSelect() {
@@ -205,10 +458,17 @@
     if (el("fillerCleanupLabel")) {
       el("fillerCleanupLabel").textContent = LANG_META[nextLang].fillerLabel;
     }
+
+    if (!state.hasTranscribed && DEFAULT_RAW_SAMPLES_BY_LANG[nextLang]) {
+      state.rawSegments = cloneSegmentList(DEFAULT_RAW_SAMPLES_BY_LANG[nextLang]);
+      rechunkSegments();
+    }
+
     window.VoxGeminiService.saveConfig({ defaultLanguage: nextLang });
     renderPresetGrid();
     renderTranscriptList();
     setStatus("Caption language set to " + LANG_META[nextLang].label + ".", 0, false);
+    scheduleLiveTimelineSync(80);
   }
 
   /**
@@ -304,11 +564,17 @@
         '<div class="preset-name">' + preset.name + "</div>";
 
       card.addEventListener("click", function () {
+        var prevWordsPerGroup = state.settings.wordsPerGroup;
         state.selectedPresetId = preset.id;
         state.settings = Object.assign({}, preset.settings, { timingOffset: state.settings.timingOffset || 0 });
+        if (state.settings.wordsPerGroup !== prevWordsPerGroup) {
+          rechunkSegments();
+          renderTranscriptList();
+        }
         syncControlsFromState();
         renderPresetGrid();
         renderCustomPresets();
+        scheduleLiveTimelineSync(60);
       });
 
       grid.appendChild(card);
@@ -337,12 +603,18 @@
       loadBtn.className = "custom-preset-load";
       loadBtn.textContent = cp.name;
       loadBtn.addEventListener("click", function () {
+        var prevWordsPerGroup = state.settings.wordsPerGroup;
         state.selectedPresetId = cp.id;
         state.settings = Object.assign({}, cp.settings);
+        if (state.settings.wordsPerGroup !== prevWordsPerGroup) {
+          rechunkSegments();
+          renderTranscriptList();
+        }
         syncControlsFromState();
         renderPresetGrid();
         renderCustomPresets();
         setStatus("Loaded custom preset: " + cp.name, 0, false);
+        scheduleLiveTimelineSync(60);
       });
 
       var delBtn = document.createElement("button");
@@ -369,8 +641,21 @@
     if (el("exportJsonBtn")) el("exportJsonBtn").disabled = empty;
     if (el("applyTimelineBtn")) el("applyTimelineBtn").disabled = empty;
     if (el("captionCountHint")) {
-      el("captionCountHint").textContent = state.segments.length + (state.segments.length === 1 ? " line" : " lines");
+      el("captionCountHint").textContent = state.segments.length + " chunks · " + state.settings.wordsPerGroup + "w";
     }
+  }
+
+  function syncRawSegmentsFromEditedChunks() {
+    state.rawSegments = state.segments.map(function (seg, i) {
+      return {
+        id: "raw-" + (i + 1),
+        start: Number(seg.start) || 0,
+        end: Number(seg.end) || 0.5,
+        speaker: seg.speaker || "",
+        text: String(seg.text || ""),
+        words: []
+      };
+    });
   }
 
   function renderTranscriptList() {
@@ -412,6 +697,9 @@
           state.segments[idx].end = Number((nextStart + 0.2).toFixed(2));
           endInput.value = state.segments[idx].end.toFixed(2);
         }
+        state.segments[idx].words = [];
+        syncRawSegmentsFromEditedChunks();
+        scheduleLiveTimelineSync(180);
       });
 
       var endInput = document.createElement("input");
@@ -423,6 +711,9 @@
         var nextEnd = Math.max(state.segments[idx].start + 0.2, parseFloat(endInput.value) || 0.5);
         state.segments[idx].end = nextEnd;
         endInput.value = nextEnd.toFixed(2);
+        state.segments[idx].words = [];
+        syncRawSegmentsFromEditedChunks();
+        scheduleLiveTimelineSync(180);
       });
 
       var delBtn = document.createElement("button");
@@ -432,7 +723,9 @@
       delBtn.title = "Delete segment";
       delBtn.addEventListener("click", function () {
         state.segments.splice(idx, 1);
+        syncRawSegmentsFromEditedChunks();
         renderTranscriptList();
+        scheduleLiveTimelineSync(120);
       });
 
       timeRow.appendChild(indexLabel);
@@ -460,7 +753,10 @@
 
       textArea.addEventListener("input", function () {
         state.segments[idx].text = textArea.value;
+        state.segments[idx].words = [];
+        syncRawSegmentsFromEditedChunks();
         refreshCleanedHint();
+        scheduleLiveTimelineSync(320);
       });
 
       refreshCleanedHint();
@@ -571,7 +867,10 @@
           : String(val);
         el(labelId).textContent = formatted + (suffix || "");
       }
-      if (typeof onAfterUpdate === "function") onAfterUpdate(val);
+      if (typeof onAfterUpdate === "function") {
+        onAfterUpdate(val);
+      }
+      scheduleLiveTimelineSync(eventName === "change" ? 60 : 240);
     });
   }
 
@@ -609,6 +908,27 @@
     });
   }
 
+  function offsetSegmentList(list, offsetSec) {
+    return (list || []).map(function (s, idx) {
+      return {
+        id: "raw-" + (idx + 1),
+        start: Number(((Number(s.start) || 0) + offsetSec).toFixed(2)),
+        end: Number(((Number(s.end) || 0.5) + offsetSec).toFixed(2)),
+        speaker: s.speaker || "",
+        text: String(s.text || ""),
+        words: Array.isArray(s.words)
+          ? s.words.map(function (w) {
+              return {
+                word: w.word,
+                start: Number(((Number(w.start) || 0) + offsetSec).toFixed(3)),
+                end: Number(((Number(w.end) || 0) + offsetSec).toFixed(3))
+              };
+            })
+          : []
+      };
+    });
+  }
+
   async function runTranscription() {
     var cfg = window.VoxGeminiService.loadConfig();
     if (!cfg.geminiApiKey) {
@@ -638,14 +958,14 @@
         }
 
         var selectedModel = el("modelSelect") ? el("modelSelect").value : (cfg.model || window.VoxGeminiService.DEFAULT_MODEL);
-        var allSegments = [];
+        var allRawSegments = [];
 
         for (var i = 0; i < queue.length; i++) {
           if (activeAbortController.signal.aborted) {
             throw new Error("Transcription cancelled by user.");
           }
           var item = queue[i];
-          var stepBase = 15 + Math.round((i / queue.length) * 75);
+          var stepBase = 15 + Math.round((i / queue.length) * 65);
 
           setStatus("Extracting 16kHz mono audio (" + (i + 1) + "/" + queue.length + "): " + item.label + "...", stepBase, false);
           var extractorResult = await window.VoxAudioExtractor.extractAudioOnly({
@@ -666,38 +986,32 @@
             language: state.language,
             wordsPerGroup: state.settings.wordsPerGroup,
             cleanFillers: state.cleanFillers,
+            clipDurationSec: item.durationSec,
             signal: activeAbortController.signal
           });
 
-          segs.forEach(function (s) {
-            var offset = item.timelineOffsetSec;
-            allSegments.push({
-              id: "seg-tmp",
-              start: Number((s.start + offset).toFixed(2)),
-              end: Number((s.end + offset).toFixed(2)),
-              speaker: s.speaker || "",
-              text: s.text,
-              words: Array.isArray(s.words)
-                ? s.words.map(function (w) {
-                    return {
-                      word: w.word,
-                      start: Number((w.start + offset).toFixed(2)),
-                      end: Number((w.end + offset).toFixed(2))
-                    };
-                  })
-                : []
-            });
-          });
+          var rawBatch = Array.isArray(segs.rawSegments) && segs.rawSegments.length > 0
+            ? segs.rawSegments
+            : segs;
+          allRawSegments = allRawSegments.concat(offsetSegmentList(rawBatch, item.timelineOffsetSec));
         }
 
-        allSegments.sort(function (a, b) { return a.start - b.start; });
-        state.segments = allSegments.map(function (s, idx) {
-          s.id = "seg-" + (idx + 1);
-          return s;
-        });
-
+        allRawSegments.sort(function (a, b) { return a.start - b.start; });
+        state.rawSegments = allRawSegments;
+        state.hasTranscribed = true;
+        state.hasTimelineCaptions = true;
+        rechunkSegments();
         renderTranscriptList();
-        setStatus("Completed: " + state.segments.length + " " + langName + " caption segments generated.", 100, false);
+
+        setStatus(
+          "Transcribed " + state.segments.length + " " + langName + " chunks (" +
+          state.settings.wordsPerGroup + "w/group). Syncing to Premiere Pro timeline...",
+          88,
+          false
+        );
+
+        // Immediately place animated captions onto dedicated Premiere Video Track & Program Monitor
+        syncAnimatedCaptionsToPremiere(true);
       } catch (err) {
         var isCancel = activeAbortController && activeAbortController.signal.aborted;
         setStatus(err.message || "Transcription failed.", 0, !isCancel);
@@ -738,40 +1052,6 @@
     setStatus("Exported " + defaultFilename, 100, false);
   }
 
-  function applyToPremiereTimeline() {
-    if (state.segments.length === 0) {
-      setStatus("Generate or add caption lines first.", 0, true);
-      return;
-    }
-    if (!fs || !path || !os) {
-      setStatus("File system unavailable outside Adobe CEP runtime.", 0, true);
-      return;
-    }
-    try {
-      var tempDir = path.join(os.tmpdir(), "VoXSinhala_by_kxcore");
-      if (!fs.existsSync(tempDir)) fs.mkdirSync(tempDir, { recursive: true });
-      var srtPath = path.join(tempDir, "VoXSinhala_Captions_" + Date.now() + ".srt");
-      fs.writeFileSync(srtPath, "\uFEFF" + buildSrtContent(), "utf8");
-
-      var escapedPath = srtPath.replace(/\\/g, "\\\\");
-      var styleJson = JSON.stringify(state.settings).replace(/\\/g, "\\\\").replace(/"/g, '\\"');
-      csInterface.evalScript('voxApplyCaptionsToTimeline("' + escapedPath + '", 0, "' + styleJson + '")', function (resRaw) {
-        try {
-          var res = JSON.parse(resRaw);
-          if (res.ok) {
-            setStatus(res.note || "Captions applied to Premiere Pro timeline.", 100, false);
-          } else {
-            setStatus(res.error || "Could not attach captions to timeline.", 0, true);
-          }
-        } catch (e) {
-          setStatus("Timeline bridge response error.", 0, true);
-        }
-      });
-    } catch (err) {
-      setStatus("Failed to write SRT: " + err.message, 0, true);
-    }
-  }
-
   function applyCustomFont(customVal) {
     var input = el("customFontInput");
     var val = (typeof customVal === "string" ? customVal : (input ? input.value : "")).trim();
@@ -779,8 +1059,12 @@
     state.settings.fontFamily = val;
     ensureFontOptionExists(val);
     if (el("fontSelect")) el("fontSelect").value = val;
+    if (window.VoxFontScanner && state.localFontMap[val]) {
+      window.VoxFontScanner.ensureLocalFontCss(val, state.localFontMap[val]);
+    }
     if (input && typeof customVal !== "string") input.value = "";
     setStatus("Applied font: " + val, 0, false);
+    scheduleLiveTimelineSync(80);
   }
 
   function handleBrowseFontFile() {
@@ -940,20 +1224,49 @@
 
     el("fillerCleanupToggle").addEventListener("change", function (e) {
       state.cleanFillers = e.target.checked;
+      rechunkSegments();
       renderTranscriptList();
+      scheduleLiveTimelineSync(80);
     });
+
+    if (el("liveTimelineSyncToggle")) {
+      el("liveTimelineSyncToggle").checked = state.liveTimelineSync;
+      el("liveTimelineSyncToggle").addEventListener("change", function (e) {
+        state.liveTimelineSync = Boolean(e.target.checked);
+        setStatus(
+          state.liveTimelineSync
+            ? "Live Program Monitor sync enabled."
+            : "Live Program Monitor sync paused — click 'Rebuild Timeline Captions' to push edits.",
+          0,
+          false
+        );
+        if (state.liveTimelineSync && state.hasTimelineCaptions) {
+          syncAnimatedCaptionsToPremiere(false);
+        }
+      });
+    }
+
+    if (el("syncSrtTrackToggle")) {
+      el("syncSrtTrackToggle").checked = state.syncSrtTrack;
+      el("syncSrtTrackToggle").addEventListener("change", function (e) {
+        state.syncSrtTrack = Boolean(e.target.checked);
+      });
+    }
 
     el("addLineBtn").addEventListener("click", function () {
       var meta = LANG_META[state.language] || LANG_META.si;
       var lastEnd = state.segments.length > 0 ? state.segments[state.segments.length - 1].end : 0;
-      state.segments.push({
-        id: "seg-" + Date.now(),
+      state.rawSegments.push({
+        id: "raw-" + Date.now(),
         start: Number((lastEnd + 0.15).toFixed(2)),
         end: Number((lastEnd + 2.4).toFixed(2)),
         speaker: meta.defaultSpeaker,
-        text: meta.defaultLine
+        text: meta.defaultLine,
+        words: []
       });
+      rechunkSegments();
       renderTranscriptList();
+      scheduleLiveTimelineSync(120);
     });
 
     el("exportSrtBtn").addEventListener("click", function () {
@@ -965,7 +1278,14 @@
       saveExportFile("VoXSinhala_backup.json", payload, "application/json;charset=utf-8");
     });
 
-    el("applyTimelineBtn").addEventListener("click", applyToPremiereTimeline);
+    if (el("clearTimelineBtn")) {
+      el("clearTimelineBtn").addEventListener("click", clearAnimatedCaptionsFromPremiere);
+    }
+
+    el("applyTimelineBtn").addEventListener("click", function () {
+      state.hasTimelineCaptions = true;
+      syncAnimatedCaptionsToPremiere(true);
+    });
 
     if (el("applyCustomFontBtn")) {
       el("applyCustomFontBtn").addEventListener("click", function () { applyCustomFont(); });
@@ -997,7 +1317,10 @@
       }
     });
     bindControl("fontSizeRange", "fontSize", Number, "fontSizeVal", "px");
-    bindControl("wordsPerGroupRange", "wordsPerGroup", Number, "wordsPerGroupVal", "");
+    bindControl("wordsPerGroupRange", "wordsPerGroup", Number, "wordsPerGroupVal", "", function () {
+      rechunkSegments();
+      renderTranscriptList();
+    });
     bindControl("textColorPicker", "textColor", String);
     bindControl("highlightColorPicker", "highlightColor", String);
     bindControl("baseTintPicker", "baseTintColor", String);

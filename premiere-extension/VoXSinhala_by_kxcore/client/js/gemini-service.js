@@ -251,37 +251,115 @@
     return { ok: true, model: targetModel, reply: (text || "OK").trim() };
   }
 
-  function splitPlainTextToSegments(rawText, wordsPerGroup, language, cleanFillers) {
-    var cleaned = cleanFillers ? cleanFillerWords(rawText, language) : (rawText || "").trim();
-    var tokens = cleaned.split(/\s+/).filter(Boolean);
-    var groupSize = Math.max(2, Math.min(6, Number(wordsPerGroup) || 3));
-    var defaultSpeaker = language === "en" ? "Speaker 1" : language === "ta" ? "பேச்சாளர் 1" : "කථික 1";
-    var segments = [];
-    for (var i = 0; i < tokens.length; i += groupSize) {
-      var slice = tokens.slice(i, i + groupSize);
-      var idx = Math.floor(i / groupSize);
-      var start = Number((idx * 2.2).toFixed(2));
-      var end = Number((start + Math.max(1.2, slice.length * 0.55)).toFixed(2));
-      segments.push({
-        id: "seg-" + (idx + 1),
-        start: start,
-        end: end,
-        speaker: defaultSpeaker,
-        text: slice.join(" "),
-        words: slice.map(function (w, wi) {
-          return {
-            word: w,
-            start: Number((start + wi * 0.45).toFixed(2)),
-            end: Number((start + (wi + 1) * 0.45).toFixed(2))
-          };
-        })
-      });
-    }
-    return segments;
+  function buildProportionalWordTimings(tokens, segStart, segEnd) {
+    var start = Math.max(0, Number(segStart) || 0);
+    var end = Math.max(start + 0.25, Number(segEnd) || start + tokens.length * 0.45);
+    var totalDur = end - start;
+    var weights = tokens.map(function (w) { return Math.max(1, String(w).length) + 1.5; });
+    var sumWeights = weights.reduce(function (acc, val) { return acc + val; }, 0) || 1;
+    var cursor = start;
+
+    return tokens.map(function (word, idx) {
+      var share = (weights[idx] / sumWeights) * totalDur;
+      var wStart = Number(cursor.toFixed(3));
+      cursor = idx === tokens.length - 1 ? end : Math.min(end, cursor + share);
+      var wEnd = Number(Math.max(wStart + 0.08, cursor).toFixed(3));
+      return { word: word, start: wStart, end: wEnd };
+    });
   }
 
   /**
-   * Transcribes a lightweight mono audio file into structured Unicode caption segments.
+   * Strictly splits transcript segments into fixed word-count chunks (e.g. 2, 3, 4 words)
+   * with proportional or word-level timestamps so captions never appear as huge multi-line blocks.
+   */
+  function chunkSegmentsByWordsPerGroup(rawSegments, wordsPerGroup, language, cleanFillers) {
+    var groupSize = Math.max(1, Math.min(12, Math.round(Number(wordsPerGroup) || 3)));
+    var list = Array.isArray(rawSegments) ? rawSegments : [];
+    var out = [];
+    var counter = 1;
+
+    list.forEach(function (seg) {
+      if (!seg) return;
+      var segStart = Math.max(0, Number(seg.start) || 0);
+      var segEnd = Math.max(segStart + 0.25, Number(seg.end) || segStart + 1.2);
+      var rawText = String(seg.text || "").trim();
+      var cleanedText = cleanFillers ? cleanFillerWords(rawText, language) : rawText;
+      var tokens = cleanedText.split(/\s+/).filter(Boolean);
+      if (tokens.length === 0) return;
+
+      var wordTimings = [];
+      var srcWords = Array.isArray(seg.words) ? seg.words : [];
+
+      if (srcWords.length > 0) {
+        var cleanedWords = srcWords.map(function (w) {
+          var wt = cleanFillers ? cleanFillerWords(String(w.word || ""), language) : String(w.word || "").trim();
+          return {
+            word: wt,
+            start: Number(w.start),
+            end: Number(w.end)
+          };
+        }).filter(function (w) { return w.word.length > 0 && !isNaN(w.start) && !isNaN(w.end); });
+
+        if (cleanedWords.length === tokens.length) {
+          var prevEnd = segStart;
+          wordTimings = cleanedWords.map(function (w, wi) {
+            var ws = Math.max(prevEnd, Math.min(segEnd, w.start));
+            var we = wi === cleanedWords.length - 1
+              ? Math.max(ws + 0.08, segEnd)
+              : Math.max(ws + 0.08, Math.min(segEnd, w.end));
+            prevEnd = we;
+            return {
+              word: tokens[wi],
+              start: Number(ws.toFixed(3)),
+              end: Number(we.toFixed(3))
+            };
+          });
+        }
+      }
+
+      if (wordTimings.length !== tokens.length) {
+        wordTimings = buildProportionalWordTimings(tokens, segStart, segEnd);
+      }
+
+      for (var i = 0; i < wordTimings.length; i += groupSize) {
+        var slice = wordTimings.slice(i, i + groupSize);
+        var chunkStart = Number(slice[0].start.toFixed(2));
+        var chunkEnd = Number(Math.max(chunkStart + 0.2, slice[slice.length - 1].end).toFixed(2));
+        out.push({
+          id: "seg-" + counter++,
+          start: chunkStart,
+          end: chunkEnd,
+          speaker: seg.speaker || "",
+          text: slice.map(function (w) { return w.word; }).join(" "),
+          words: slice
+        });
+      }
+    });
+
+    return out;
+  }
+
+  function splitPlainTextToSegments(rawText, wordsPerGroup, language, cleanFillers, fallbackDurationSec) {
+    var cleaned = cleanFillers ? cleanFillerWords(rawText, language) : (rawText || "").trim();
+    var tokens = cleaned.split(/\s+/).filter(Boolean);
+    if (tokens.length === 0) return [];
+    var defaultSpeaker = language === "en" ? "Speaker 1" : language === "ta" ? "பேச்சாளர் 1" : "කථික 1";
+    var totalDur = Math.max(tokens.length * 0.42, Number(fallbackDurationSec) || tokens.length * 0.45);
+    var singleSeg = [{
+      id: "raw-1",
+      start: 0,
+      end: totalDur,
+      speaker: defaultSpeaker,
+      text: tokens.join(" "),
+      words: buildProportionalWordTimings(tokens, 0, totalDur)
+    }];
+    var chunked = chunkSegmentsByWordsPerGroup(singleSeg, wordsPerGroup, language, cleanFillers);
+    chunked.rawSegments = singleSeg;
+    return chunked;
+  }
+
+  /**
+   * Transcribes a lightweight mono audio file into strictly chunked Unicode caption segments.
    */
   async function transcribeAudioFile(options) {
     var audioFilePath = options.audioFilePath;
@@ -289,7 +367,7 @@
     var apiKey = options.apiKey;
     var model = normalizeModelId(options.model);
     var language = options.language || "si";
-    var wordsPerGroup = options.wordsPerGroup || 4;
+    var wordsPerGroup = Math.max(1, Math.min(12, Number(options.wordsPerGroup) || 3));
     var cleanFillers = Boolean(options.cleanFillers);
     var signal = options.signal;
 
@@ -317,9 +395,9 @@
       : [
           "You are an expert multilingual broadcast captioner and speech-to-text engine.",
           langInstruction,
-          "Break the transcript into natural video subtitle segments of roughly " + wordsPerGroup + " words per segment.",
+          "STRICT RULE: Break the transcript into short subtitle chunks of AT MOST " + wordsPerGroup + " words per segment (never combine multiple sentences into one segment).",
           "Include accurate start and end timestamps in seconds (e.g., 0.45, 2.80), natural punctuation,",
-          "and word-level timings inside each segment's `words` array so Karaoke/Pop/Box animations sync smoothly.",
+          "and exact word-level start/end timings for EVERY word inside each segment's `words` array so word-group and Karaoke/Box/Typewriter animations sync tightly to speech.",
           "Return ONLY valid JSON matching the requested schema."
         ].join(" ");
 
@@ -386,7 +464,7 @@
     }
 
     if (isSpeechOnlyModel) {
-      return splitPlainTextToSegments(textOut, wordsPerGroup, language, cleanFillers);
+      return splitPlainTextToSegments(textOut, wordsPerGroup, language, cleanFillers, options.clipDurationSec);
     }
 
     var parsed;
@@ -394,22 +472,23 @@
       var trimmed = textOut.replace(/^```json\s*/i, "").replace(/\s*```$/i, "").trim();
       parsed = JSON.parse(trimmed);
     } catch (jsonErr) {
-      return splitPlainTextToSegments(textOut, wordsPerGroup, language, cleanFillers);
+      return splitPlainTextToSegments(textOut, wordsPerGroup, language, cleanFillers, options.clipDurationSec);
     }
 
-    var segments = Array.isArray(parsed.segments) ? parsed.segments : [];
-
-    return segments.map(function (seg, idx) {
-      var cleanedText = cleanFillers ? cleanFillerWords(seg.text, language) : (seg.text || "").trim();
+    var rawList = (Array.isArray(parsed.segments) ? parsed.segments : []).map(function (seg, idx) {
       return {
-        id: "seg-" + (idx + 1),
+        id: "raw-" + (idx + 1),
         start: Math.max(0, Number(seg.start) || 0),
-        end: Math.max(Number(seg.start) + 0.3, Number(seg.end) || 0.5),
+        end: Math.max((Number(seg.start) || 0) + 0.25, Number(seg.end) || 0.5),
         speaker: seg.speaker || "",
-        text: cleanedText,
+        text: String(seg.text || "").trim(),
         words: Array.isArray(seg.words) ? seg.words : []
       };
     }).filter(function (s) { return s.text.length > 0; });
+
+    var chunked = chunkSegmentsByWordsPerGroup(rawList, wordsPerGroup, language, cleanFillers);
+    chunked.rawSegments = rawList;
+    return chunked;
   }
 
   window.VoxGeminiService = {
@@ -423,6 +502,7 @@
     saveConfig: saveConfig,
     cleanFillerWords: cleanFillerWords,
     cleanSinhalaFillerWords: cleanSinhalaFillerWords,
+    chunkSegmentsByWordsPerGroup: chunkSegmentsByWordsPerGroup,
     testConnection: testConnection,
     transcribeAudioFile: transcribeAudioFile
   };

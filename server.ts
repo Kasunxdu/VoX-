@@ -8,6 +8,7 @@ import {
   DEFAULT_GEMINI_MODEL,
   normalizeGeminiModelId,
 } from "./src/data/models.ts";
+import { chunkCaptionSegmentsByWords } from "./src/utils/captions.ts";
 
 dotenv.config();
 
@@ -149,10 +150,11 @@ async function startServer() {
           ? "Transcribe the spoken Tamil speech in this audio accurately into clean Tamil Unicode script (தமிழ் யூனிகோட் / தமிழ் எழுத்துகள்) with natural punctuation."
           : "Transcribe the spoken Sinhala speech in this audio accurately into clean Sinhala Unicode script (සිංහල යුනිකෝඩ්) with natural punctuation.";
 
+      const groupSize = Math.max(1, Math.min(8, Math.round(Number(wordsPerGroup) || 3)));
       const prompt = [
         "You are an expert multilingual broadcast captioner and speech-to-text engine.",
         langPrompt,
-        `Split the transcript into natural video caption segments of roughly ${Math.max(2, Math.min(6, Number(wordsPerGroup) || 3))} words per segment.`,
+        `STRICT RULE: Break the transcript into short subtitle chunks of AT MOST ${groupSize} words per segment (never combine multiple sentences into one block).`,
         "Provide accurate start and end timestamps in seconds, natural punctuation, speaker label if clear, and word-level start/end timings in `words`.",
       ].join(" ");
 
@@ -162,29 +164,21 @@ async function startServer() {
           contents: { parts: [audioPart, { text: langPrompt }] },
         });
         const rawText = (transcribeRes.text ?? "").trim();
-        const cleaned = cleanFillers ? cleanCaptionFillerWords(rawText, lang) : rawText;
-        const words = cleaned.split(/\s+/).filter(Boolean);
-        const groupSize = Math.max(2, Math.min(6, Number(wordsPerGroup) || 3));
-        const segments = [];
-        for (let i = 0; i < words.length; i += groupSize) {
-          const slice = words.slice(i, i + groupSize);
-          const idx = Math.floor(i / groupSize);
-          const start = Number((idx * 2.2).toFixed(2));
-          const end = Number((start + Math.max(1.2, slice.length * 0.55)).toFixed(2));
-          segments.push({
-            id: `seg-${idx + 1}`,
-            start,
-            end,
-            speaker: lang === "en" ? "Speaker 1" : lang === "ta" ? "பேச்சாளர் 1" : "කථික 1",
-            text: slice.join(" "),
-            words: slice.map((w, wi) => ({
-              word: w,
-              start: Number((start + wi * 0.45).toFixed(2)),
-              end: Number((start + (wi + 1) * 0.45).toFixed(2)),
-            })),
-          });
-        }
-        return res.json({ ok: true, model: selectedModel, language: lang, segments });
+        const words = (cleanFillers ? cleanCaptionFillerWords(rawText, lang) : rawText)
+          .split(/\s+/)
+          .filter(Boolean);
+        const totalDur = Math.max(1.2, words.length * 0.45);
+        const rawSegments = words.length > 0
+          ? [{
+              id: "raw-1",
+              start: 0,
+              end: totalDur,
+              speaker: lang === "en" ? "Speaker 1" : lang === "ta" ? "பேச்சாளர் 1" : "කථික 1",
+              text: words.join(" "),
+            }]
+          : [];
+        const segments = chunkCaptionSegmentsByWords(rawSegments, groupSize, lang, Boolean(cleanFillers));
+        return res.json({ ok: true, model: selectedModel, language: lang, segments, rawSegments });
       }
 
       const response = await ai.models.generateContent({
@@ -227,15 +221,15 @@ async function startServer() {
       });
 
       const parsed = JSON.parse((response.text ?? '{"segments":[]}').trim());
-      const rawSegments = Array.isArray(parsed.segments) ? parsed.segments : [];
+      const parsedRawSegments = Array.isArray(parsed.segments) ? parsed.segments : [];
       const defaultSpeaker = lang === "en" ? "Speaker 1" : lang === "ta" ? "பேச்சாளர் 1" : "කථික 1";
-      const segments = rawSegments
+      const rawSegments = parsedRawSegments
         .map((seg: { start?: number; end?: number; speaker?: string; text?: string; words?: Array<{ word: string; start: number; end: number }> }, idx: number) => {
-          const text = cleanFillers ? cleanCaptionFillerWords(seg.text ?? "", lang) : (seg.text ?? "").trim();
+          const text = (seg.text ?? "").trim();
           const start = Math.max(0, Number(seg.start) || 0);
           const end = Math.max(start + 0.3, Number(seg.end) || start + 1.5);
           return {
-            id: `seg-${idx + 1}`,
+            id: `raw-${idx + 1}`,
             start,
             end,
             speaker: seg.speaker || defaultSpeaker,
@@ -245,7 +239,9 @@ async function startServer() {
         })
         .filter((s: { text: string }) => s.text.length > 0);
 
-      res.json({ ok: true, model: selectedModel, language: lang, segments });
+      const segments = chunkCaptionSegmentsByWords(rawSegments, groupSize, lang, Boolean(cleanFillers));
+
+      res.json({ ok: true, model: selectedModel, language: lang, segments, rawSegments });
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : "Transcription failed.";
       res.status(502).json({ ok: false, error: message });

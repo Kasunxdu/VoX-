@@ -11,7 +11,7 @@ import {
   SAMPLE_SEGMENTS_BY_LANG,
   SINHALA_FONT_OPTIONS,
 } from "./data/presets";
-import { buildSrtString } from "./utils/captions";
+import { buildSrtString, chunkCaptionSegmentsByWords } from "./utils/captions";
 import {
   DEFAULT_GEMINI_MODEL,
   GEMINI_MODEL_OPTIONS,
@@ -85,10 +85,18 @@ export default function App() {
   const [availableFonts, setAvailableFonts] = useState<string[]>(SINHALA_FONT_OPTIONS);
   const [scannedFontCount, setScannedFontCount] = useState<number>(0);
 
-  const [segments, setSegments] = useState<CaptionSegment[]>(
+  const [rawSegments, setRawSegments] = useState<CaptionSegment[]>(
     SAMPLE_SEGMENTS_BY_LANG.si
   );
   const [cleanFillers, setCleanFillers] = useState<boolean>(true);
+  const [segments, setSegments] = useState<CaptionSegment[]>(() =>
+    chunkCaptionSegmentsByWords(
+      SAMPLE_SEGMENTS_BY_LANG.si,
+      CAPTION_STYLE_PRESETS[0].settings.wordsPerGroup,
+      "si",
+      true
+    )
+  );
   const [customPresets, setCustomPresets] = useState<CustomUserPreset[]>(() => {
     try {
       const saved = localStorage.getItem(CUSTOM_PRESETS_KEY);
@@ -227,12 +235,24 @@ export default function App() {
     };
   }, []);
 
-  const handleChangeLanguage = useCallback((nextLang: CaptionLanguage) => {
-    setLanguage(nextLang);
-    setSegments(SAMPLE_SEGMENTS_BY_LANG[nextLang]);
-    setStatusIsError(false);
-    setStatusMessage(`Caption language set to ${LANG_LABELS[nextLang]}.`);
-  }, []);
+  const handleChangeLanguage = useCallback(
+    (nextLang: CaptionLanguage) => {
+      setLanguage(nextLang);
+      const nextRaw = SAMPLE_SEGMENTS_BY_LANG[nextLang];
+      setRawSegments(nextRaw);
+      setSegments(
+        chunkCaptionSegmentsByWords(
+          nextRaw,
+          settings.wordsPerGroup,
+          nextLang,
+          cleanFillers
+        )
+      );
+      setStatusIsError(false);
+      setStatusMessage(`Caption language set to ${LANG_LABELS[nextLang]}.`);
+    },
+    [cleanFillers, settings.wordsPerGroup]
+  );
 
   const handleChangeSourceMode = useCallback(
     (mode: AudioSourceMode) => {
@@ -339,24 +359,41 @@ export default function App() {
     }
   }, [inspectPremiereTarget, selectedModel, sourceMode]);
 
-  const handleSelectPreset = useCallback((presetId: string) => {
-    const preset = CAPTION_STYLE_PRESETS.find((p) => p.id === presetId);
-    if (!preset) return;
-    setSelectedPresetId(preset.id);
-    setSettings((prev) => ({
-      ...preset.settings,
-      timingOffset: prev.timingOffset,
-    }));
-  }, []);
+  const handleSelectPreset = useCallback(
+    (presetId: string) => {
+      const preset = CAPTION_STYLE_PRESETS.find((p) => p.id === presetId);
+      if (!preset) return;
+      setSelectedPresetId(preset.id);
+      setSettings((prev) => ({
+        ...preset.settings,
+        timingOffset: prev.timingOffset,
+      }));
+      setSegments(
+        chunkCaptionSegmentsByWords(
+          rawSegments,
+          preset.settings.wordsPerGroup,
+          language,
+          cleanFillers
+        )
+      );
+    },
+    [cleanFillers, language, rawSegments]
+  );
 
   const handleUpdateSetting = useCallback(
     <K extends keyof CaptionStyleSettings>(key: K, val: CaptionStyleSettings[K]) => {
       if (key === "fontFamily" && typeof val === "string" && val.trim()) {
         setAvailableFonts((prev) => (prev.includes(val) ? prev : [val, ...prev]));
       }
+      if (key === "wordsPerGroup") {
+        const nextCount = Number(val) || 3;
+        setSegments(
+          chunkCaptionSegmentsByWords(rawSegments, nextCount, language, cleanFillers)
+        );
+      }
       setSettings((prev) => ({ ...prev, [key]: val }));
     },
-    []
+    [cleanFillers, language, rawSegments]
   );
 
   const handleSaveCustomPreset = useCallback(
@@ -377,12 +414,23 @@ export default function App() {
     [customPresets, settings]
   );
 
-  const handleLoadCustomPreset = useCallback((preset: CustomUserPreset) => {
-    setSelectedPresetId(preset.id);
-    setSettings({ ...preset.settings });
-    setStatusIsError(false);
-    setStatusMessage(`Loaded custom preset "${preset.name}".`);
-  }, []);
+  const handleLoadCustomPreset = useCallback(
+    (preset: CustomUserPreset) => {
+      setSelectedPresetId(preset.id);
+      setSettings({ ...preset.settings });
+      setSegments(
+        chunkCaptionSegmentsByWords(
+          rawSegments,
+          preset.settings.wordsPerGroup,
+          language,
+          cleanFillers
+        )
+      );
+      setStatusIsError(false);
+      setStatusMessage(`Loaded custom preset "${preset.name}".`);
+    },
+    [cleanFillers, language, rawSegments]
+  );
 
   const handleDeleteCustomPreset = useCallback(
     (id: string) => {
@@ -409,15 +457,25 @@ export default function App() {
 
     transcribeTimerRef.current = window.setTimeout(() => {
       transcribeTimerRef.current = null;
-      const nextSegments = SAMPLE_SEGMENTS_BY_LANG[language];
-      setSegments(nextSegments);
+      const nextRaw = SAMPLE_SEGMENTS_BY_LANG[language];
+      const chunked = chunkCaptionSegmentsByWords(
+        nextRaw,
+        settings.wordsPerGroup,
+        language,
+        cleanFillers
+      );
+      setRawSegments(nextRaw);
+      setSegments(chunked);
       setTranscribing(false);
       setProgress(100);
       setStatusMessage(
-        `Generated ${nextSegments.length} ${LANG_LABELS[language]} caption segments from ${SOURCE_LABELS[sourceMode]}.`
+        `Generated ${chunked.length} ${LANG_LABELS[language]} chunks (${settings.wordsPerGroup}w/group) from ${SOURCE_LABELS[sourceMode]}.`
+      );
+      setTimelineAppliedMessage(
+        `Auto-synced ${chunked.length} animated ${LANG_LABELS[language]} chunks to dedicated Premiere Video Track.`
       );
     }, 350);
-  }, [language, sourceMode]);
+  }, [cleanFillers, language, settings.wordsPerGroup, sourceMode]);
 
   const handleCancelTranscription = useCallback(() => {
     if (transcribeTimerRef.current !== null) {
@@ -539,15 +597,33 @@ export default function App() {
           onSaveCustomPreset={handleSaveCustomPreset}
           onLoadCustomPreset={handleLoadCustomPreset}
           onDeleteCustomPreset={handleDeleteCustomPreset}
-          onToggleCleanFillers={setCleanFillers}
-          onUpdateSegment={(id, patch) =>
-            setSegments((prev) =>
-              prev.map((s) => (s.id === id ? { ...s, ...patch } : s))
-            )
-          }
-          onDeleteSegment={(id) =>
-            setSegments((prev) => prev.filter((s) => s.id !== id))
-          }
+          onToggleCleanFillers={(nextVal) => {
+            setCleanFillers(nextVal);
+            setSegments(
+              chunkCaptionSegmentsByWords(
+                rawSegments,
+                settings.wordsPerGroup,
+                language,
+                nextVal
+              )
+            );
+          }}
+          onUpdateSegment={(id, patch) => {
+            setSegments((prev) => {
+              const updated = prev.map((s) =>
+                s.id === id ? { ...s, ...patch, words: undefined } : s
+              );
+              setRawSegments(updated);
+              return updated;
+            });
+          }}
+          onDeleteSegment={(id) => {
+            setSegments((prev) => {
+              const updated = prev.filter((s) => s.id !== id);
+              setRawSegments(updated);
+              return updated;
+            });
+          }}
           onAddSegment={() => {
             const lastEnd =
               segments.length > 0 ? segments[segments.length - 1].end : 0;
@@ -563,16 +639,25 @@ export default function App() {
                 : language === "ta"
                 ? "பேச்சாளர் 1"
                 : "කථික 1";
-            setSegments((prev) => [
-              ...prev,
+            const nextRaw = [
+              ...rawSegments,
               {
-                id: `seg-${Date.now()}`,
+                id: `raw-${Date.now()}`,
                 start: Number((lastEnd + 0.15).toFixed(2)),
                 end: Number((lastEnd + 2.4).toFixed(2)),
                 speaker: defaultSpeaker,
                 text: defaultText,
               },
-            ]);
+            ];
+            setRawSegments(nextRaw);
+            setSegments(
+              chunkCaptionSegmentsByWords(
+                nextRaw,
+                settings.wordsPerGroup,
+                language,
+                cleanFillers
+              )
+            );
           }}
           onExportSrt={handleExportSrt}
           onExportJson={handleExportJson}

@@ -181,3 +181,87 @@ function encodeMono16BitWav(samples: Float32Array, sampleRate: number): ArrayBuf
 
   return buffer;
 }
+
+export function chunkCaptionSegmentsByWords(
+  rawSegments: CaptionSegment[],
+  wordsPerGroup: number,
+  language: CaptionLanguage = "si",
+  cleanFillers = true
+): CaptionSegment[] {
+  const groupSize = Math.max(1, Math.min(12, Math.round(Number(wordsPerGroup) || 3)));
+  const out: CaptionSegment[] = [];
+  let counter = 1;
+
+  for (const seg of rawSegments || []) {
+    if (!seg) continue;
+    const segStart = Math.max(0, Number(seg.start) || 0);
+    const segEnd = Math.max(segStart + 0.25, Number(seg.end) || segStart + 1.2);
+    const rawText = String(seg.text || "").trim();
+    const cleaned = cleanFillers ? cleanCaptionFillerWords(rawText, language) : rawText;
+    const tokens = cleaned.split(/\s+/).filter(Boolean);
+    if (tokens.length === 0) continue;
+
+    let wordTimings: Array<{ word: string; start: number; end: number }> = [];
+    const srcWords = Array.isArray(seg.words) ? seg.words : [];
+
+    if (srcWords.length > 0) {
+      const cleanedWords = srcWords
+        .map((w) => ({
+          word: cleanFillers
+            ? cleanCaptionFillerWords(String(w.word || ""), language)
+            : String(w.word || "").trim(),
+          start: Number(w.start),
+          end: Number(w.end),
+        }))
+        .filter((w) => w.word.length > 0 && !Number.isNaN(w.start) && !Number.isNaN(w.end));
+
+      if (cleanedWords.length === tokens.length) {
+        let prevEnd = segStart;
+        wordTimings = cleanedWords.map((w, wi) => {
+          const ws = Math.max(prevEnd, Math.min(segEnd, w.start));
+          const we =
+            wi === cleanedWords.length - 1
+              ? Math.max(ws + 0.08, segEnd)
+              : Math.max(ws + 0.08, Math.min(segEnd, w.end));
+          prevEnd = we;
+          return {
+            word: tokens[wi],
+            start: Number(ws.toFixed(3)),
+            end: Number(we.toFixed(3)),
+          };
+        });
+      }
+    }
+
+    if (wordTimings.length !== tokens.length) {
+      const totalDur = segEnd - segStart;
+      const weights = tokens.map((w) => Math.max(1, w.length) + 1.5);
+      const sumWeights = weights.reduce((acc, v) => acc + v, 0) || 1;
+      let cursor = segStart;
+      wordTimings = tokens.map((word, idx) => {
+        const share = (weights[idx] / sumWeights) * totalDur;
+        const wStart = Number(cursor.toFixed(3));
+        cursor = idx === tokens.length - 1 ? segEnd : Math.min(segEnd, cursor + share);
+        const wEnd = Number(Math.max(wStart + 0.08, cursor).toFixed(3));
+        return { word, start: wStart, end: wEnd };
+      });
+    }
+
+    for (let i = 0; i < wordTimings.length; i += groupSize) {
+      const slice = wordTimings.slice(i, i + groupSize);
+      const chunkStart = Number(slice[0].start.toFixed(2));
+      const chunkEnd = Number(Math.max(chunkStart + 0.2, slice[slice.length - 1].end).toFixed(2));
+      out.push({
+        id: `seg-${counter++}`,
+        start: chunkStart,
+        end: chunkEnd,
+        speaker: seg.speaker || "",
+        text: slice.map((w) => w.word).join(" "),
+        words: slice,
+      });
+    }
+  }
+
+  return out;
+}
+

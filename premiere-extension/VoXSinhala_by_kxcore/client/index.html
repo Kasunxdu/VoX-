@@ -124,7 +124,7 @@
             </div>
             <div class="field">
               <div class="field-row"><span>Words / Group</span><span id="wordsPerGroupVal" class="val-readout">3</span></div>
-              <input id="wordsPerGroupRange" type="range" min="2" max="6" value="3" />
+              <input id="wordsPerGroupRange" type="range" min="1" max="8" value="3" />
             </div>
             <div class="field">
               <div class="field-row"><span>Text Color</span></div>
@@ -261,10 +261,10 @@
         </div>
       </details>
 
-      <!-- Live Editable Transcripts & Apply -->
+      <!-- Live Editable Transcripts & Real-Time Timeline Sync -->
       <details class="pr-section" open>
         <summary>
-          <span>Captions &amp; Apply to Timeline</span>
+          <span>Captions &amp; Program Monitor Sync</span>
           <span id="captionCountHint" class="summary-hint">2 lines</span>
         </summary>
         <div class="pr-section-body">
@@ -275,11 +275,22 @@
             </label>
             <button id="addLineBtn" type="button" class="btn btn-xs">+ Add Line</button>
           </div>
+          <div class="transcript-header-row" style="padding-top:2px;">
+            <label class="checkbox-label" title="Automatically re-render and update Premiere Pro Program Monitor when styles, presets, fonts, or words change">
+              <input id="liveTimelineSyncToggle" type="checkbox" checked />
+              <span>Live Program Monitor Sync</span>
+            </label>
+            <label class="checkbox-label" title="Also attach a native .SRT caption track when rebuilding timeline captions">
+              <input id="syncSrtTrackToggle" type="checkbox" />
+              <span>+ Native .SRT Track</span>
+            </label>
+          </div>
           <div id="transcriptList" class="transcript-list"></div>
           <div style="display:flex;flex-wrap:wrap;gap:5px;">
             <button id="exportSrtBtn" type="button" class="btn">Export .SRT</button>
             <button id="exportJsonBtn" type="button" class="btn">Export .JSON</button>
-            <button id="applyTimelineBtn" type="button" class="btn btn-primary" style="flex:1;">Apply to Timeline</button>
+            <button id="clearTimelineBtn" type="button" class="btn" title="Remove VoXSinhala animated caption clips from active sequence">Clear Track</button>
+            <button id="applyTimelineBtn" type="button" class="btn btn-primary" style="flex:1;">Rebuild Timeline Captions</button>
           </div>
         </div>
       </details>
@@ -304,6 +315,7 @@
   <script src="./js/font-scanner.js"></script>
   <script src="./js/gemini-service.js"></script>
   <script src="./js/audio-extractor.js"></script>
+  <script src="./js/caption-renderer.js"></script>
   <script src="./js/panel.js"></script>
 </body>
 </html>

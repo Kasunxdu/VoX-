@@ -596,8 +596,8 @@ export const PremierePanelInspector: React.FC<PremierePanelInspectorProps> = ({
               </div>
               <input
                 type="range"
-                min={2}
-                max={6}
+                min={1}
+                max={8}
                 value={settings.wordsPerGroup}
                 onChange={(e) =>
                   onUpdateSetting("wordsPerGroup", Number(e.target.value))
