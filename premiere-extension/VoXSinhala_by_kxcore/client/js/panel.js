@@ -192,12 +192,124 @@
       .replace(/\\/g, "\\\\")
       .replace(/"/g, '\\"')
       .replace(/\r/g, "\\r")
-      .replace(/\n/g, "\\n");
+      .replace(/\n/g, "\\n")
+      .replace(/\t/g, "\\t")
+      .replace(/\u2028/g, "\\u2028")
+      .replace(/\u2029/g, "\\u2029");
+  }
+
+  function formatRawExtendScriptPreview(raw) {
+    if (raw === null) return "<null>";
+    if (typeof raw === "undefined") return "<undefined>";
+    var s = String(raw);
+    if (!s) return "<empty>";
+    return s.length > 220 ? (s.slice(0, 220) + "...") : s;
+  }
+
+  function parseExtendScriptJson(callLabel, raw) {
+    var preview = formatRawExtendScriptPreview(raw);
+    if (typeof raw !== "string" || !raw.replace(/^\uFEFF/, "").trim()) {
+      console.error("[VoXSinhala Bridge] Non-string or empty ExtendScript response for " + callLabel + ". Raw:", raw);
+      return {
+        ok: false,
+        parseError: true,
+        rawResponse: preview,
+        error: "Could not parse ExtendScript response (" + callLabel + "). Raw: " + preview
+      };
+    }
+
+    var cleaned = raw.replace(/^\uFEFF/, "").trim();
+    try {
+      var parsed = JSON.parse(cleaned);
+      if (!parsed || typeof parsed !== "object") {
+        console.error("[VoXSinhala Bridge] Expected JSON object from " + callLabel + ". Raw:", raw);
+        return {
+          ok: false,
+          parseError: true,
+          rawResponse: preview,
+          error: "Invalid JSON payload (" + callLabel + "). Raw: " + preview
+        };
+      }
+      return parsed;
+    } catch (e) {
+      console.error("[VoXSinhala Bridge] JSON.parse failed for " + callLabel + ". Raw response:", raw, e);
+      return {
+        ok: false,
+        parseError: true,
+        rawResponse: preview,
+        error: "Could not parse ExtendScript response (" + callLabel + "). Raw: " + preview
+      };
+    }
+  }
+
+  /**
+   * Executes an ExtendScript expression and parses its JSON response.
+   * If Premiere Pro returns "EvalScript error." or "undefined" (e.g. hostscript.jsx not yet loaded),
+   * attempts a one-time $.evalFile recovery of host/hostscript.jsx and retries.
+   * Always surfaces the raw ExtendScript response in console and error strings if parsing fails.
+   */
+  function evalExtendScriptJson(callLabel, script, callback) {
+    if (!window.__adobe_cep__) {
+      if (typeof callback === "function") {
+        callback({ ok: false, error: "Not running inside Adobe Premiere Pro CEP." }, "");
+      }
+      return;
+    }
+
+    csInterface.evalScript(script, function (raw) {
+      var trimmed = typeof raw === "string" ? raw.trim() : "";
+      var needsReload =
+        trimmed === "EvalScript error." ||
+        trimmed === "undefined" ||
+        trimmed === "";
+
+      if (!needsReload) {
+        var parsedOk = parseExtendScriptJson(callLabel, raw);
+        if (typeof callback === "function") callback(parsedOk, raw);
+        return;
+      }
+
+      var extRoot = "";
+      try {
+        extRoot = csInterface.getSystemPath(CSInterface.SystemPath.EXTENSION) || "";
+      } catch (eRoot) {}
+
+      if (!extRoot || !path) {
+        var noRootParsed = parseExtendScriptJson(callLabel, raw);
+        if (typeof callback === "function") callback(noRootParsed, raw);
+        return;
+      }
+
+      var hostJsxPath = path.join(extRoot, "host", "hostscript.jsx").replace(/\\/g, "/");
+      var escapedHostJsx = escapeForExtendScriptString(hostJsxPath);
+      var reloadCmd = 'try { $.evalFile("' + escapedHostJsx + '"); "OK"; } catch (voxLoadErr) { "LOAD_ERR:" + String(voxLoadErr); }';
+
+      console.warn("[VoXSinhala Bridge] ExtendScript returned '" + formatRawExtendScriptPreview(raw) + "' for " + callLabel + "; attempting $.evalFile reload:", hostJsxPath);
+
+      csInterface.evalScript(reloadCmd, function (loadRes) {
+        if (loadRes !== "OK") {
+          console.error("[VoXSinhala Bridge] hostscript.jsx $.evalFile reload failed. Raw loadRes:", loadRes, "| Original raw:", raw);
+          var failParsed = {
+            ok: false,
+            parseError: true,
+            rawResponse: formatRawExtendScriptPreview(raw) + " | reload=" + formatRawExtendScriptPreview(loadRes),
+            error: "ExtendScript host load failed (" + callLabel + "). Raw: " + formatRawExtendScriptPreview(raw) + " [" + formatRawExtendScriptPreview(loadRes) + "]"
+          };
+          if (typeof callback === "function") callback(failParsed, raw);
+          return;
+        }
+
+        csInterface.evalScript(script, function (retryRaw) {
+          var retryParsed = parseExtendScriptJson(callLabel, retryRaw);
+          if (typeof callback === "function") callback(retryParsed, retryRaw);
+        });
+      });
+    });
   }
 
   function attachOptionalSrtTrack(callback) {
     if (!fs || !path || !os) {
-      if (typeof callback === "function") callback();
+      if (typeof callback === "function") callback({ ok: false, error: "File system unavailable." });
       return;
     }
     try {
@@ -208,11 +320,15 @@
 
       var escapedPath = escapeForExtendScriptString(srtPath);
       var styleJson = escapeForExtendScriptString(JSON.stringify(state.settings));
-      csInterface.evalScript('voxApplyCaptionsToTimeline("' + escapedPath + '", 0, "' + styleJson + '")', function () {
-        if (typeof callback === "function") callback();
-      });
+      evalExtendScriptJson(
+        "voxApplyCaptionsToTimeline",
+        'voxApplyCaptionsToTimeline("' + escapedPath + '", 0, "' + styleJson + '")',
+        function (res) {
+          if (typeof callback === "function") callback(res);
+        }
+      );
     } catch (e) {
-      if (typeof callback === "function") callback();
+      if (typeof callback === "function") callback({ ok: false, error: e.message });
     }
   }
 
@@ -256,17 +372,10 @@
       setStatus("Rendering animated captions for Premiere Pro Program Monitor...", 85, false);
     }
 
-    csInterface.evalScript("voxGetSequenceDisplayInfo()", function (infoRaw) {
-      var info;
-      try {
-        info = JSON.parse(infoRaw);
-      } catch (e) {
-        info = { ok: false, error: "Could not read sequence geometry." };
-      }
-
+    evalExtendScriptJson("voxGetSequenceDisplayInfo", "voxGetSequenceDisplayInfo()", function (info) {
       if (!info || !info.ok) {
         isSyncingTimeline = false;
-        if (isManualRebuild) {
+        if (isManualRebuild || (info && info.parseError)) {
           setStatus((info && info.error) || "Open an active sequence in Premiere Pro first.", 0, true);
         }
         if (pendingResync) {
@@ -288,32 +397,37 @@
         });
 
         var escapedClipsJson = escapeForExtendScriptString(JSON.stringify(renderRes.clips));
-        csInterface.evalScript('voxSyncAnimatedCaptions("' + escapedClipsJson + '")', function (resRaw) {
-          try {
-            var res = JSON.parse(resRaw);
-            if (res && res.ok) {
-              state.hasTimelineCaptions = true;
-              var doneMsg = res.note || ("Synced " + (res.placedCount || 0) + " caption frame(s) to Program Monitor.");
-              if (state.syncSrtTrack && isManualRebuild) {
-                attachOptionalSrtTrack(function () {
-                  setStatus(doneMsg + " (+ Native .SRT track attached)", 100, false);
-                });
+        evalExtendScriptJson(
+          "voxSyncAnimatedCaptions",
+          'voxSyncAnimatedCaptions("' + escapedClipsJson + '")',
+          function (res) {
+            try {
+              if (res && res.ok) {
+                state.hasTimelineCaptions = true;
+                var doneMsg = res.note || ("Synced " + (res.placedCount || 0) + " caption frame(s) to Program Monitor.");
+                if (state.syncSrtTrack && isManualRebuild) {
+                  attachOptionalSrtTrack(function (srtRes) {
+                    if (srtRes && srtRes.ok) {
+                      setStatus(doneMsg + " (+ Native .SRT track attached)", 100, false);
+                    } else {
+                      setStatus(doneMsg + " (SRT note: " + ((srtRes && srtRes.error) || "skipped") + ")", 100, false);
+                    }
+                  });
+                } else {
+                  setStatus(doneMsg, 100, false);
+                }
               } else {
-                setStatus(doneMsg, 100, false);
+                setStatus((res && res.error) || "Could not sync animated captions to timeline.", 0, true);
               }
-            } else {
-              setStatus((res && res.error) || "Could not sync animated captions to timeline.", 0, true);
-            }
-          } catch (parseErr) {
-            setStatus("Timeline sync response error.", 0, true);
-          } finally {
-            isSyncingTimeline = false;
-            if (pendingResync) {
-              pendingResync = false;
-              syncAnimatedCaptionsToPremiere(false);
+            } finally {
+              isSyncingTimeline = false;
+              if (pendingResync) {
+                pendingResync = false;
+                syncAnimatedCaptionsToPremiere(false);
+              }
             }
           }
-        });
+        );
       } catch (renderErr) {
         isSyncingTimeline = false;
         setStatus("Caption frame render failed: " + renderErr.message, 0, true);
@@ -348,17 +462,12 @@
       setStatus("Caption track state reset (open in Premiere Pro to clear timeline clips).", 0, false);
       return;
     }
-    csInterface.evalScript("voxClearAnimatedCaptions()", function (raw) {
-      try {
-        var res = JSON.parse(raw);
-        if (res && res.ok) {
-          state.hasTimelineCaptions = false;
-          setStatus("Cleared " + (res.removedCount || 0) + " VoXSinhala caption clip(s) from sequence.", 0, false);
-        } else {
-          setStatus((res && res.error) || "Failed to clear caption track.", 0, true);
-        }
-      } catch (e) {
-        setStatus("Error clearing Premiere Pro caption track.", 0, true);
+    evalExtendScriptJson("voxClearAnimatedCaptions", "voxClearAnimatedCaptions()", function (res) {
+      if (res && res.ok) {
+        state.hasTimelineCaptions = false;
+        setStatus("Cleared " + (res.removedCount || 0) + " VoXSinhala caption clip(s) from sequence.", 0, false);
+      } else {
+        setStatus((res && res.error) || "Failed to clear caption track.", 0, true);
       }
     });
   }
@@ -490,16 +599,30 @@
       return;
     }
 
-    csInterface.evalScript('voxGetSequenceContext("' + state.sourceMode + '")', function (rawCtx) {
-      try {
-        var ctx = JSON.parse(rawCtx);
+    evalExtendScriptJson(
+      "voxGetSequenceContext",
+      'voxGetSequenceContext("' + escapeForExtendScriptString(state.sourceMode) + '")',
+      function (ctx) {
         state.lastPremiereCtx = ctx;
+
+        if (!ctx || ctx.parseError) {
+          bar.className = "premiere-target-bar warn";
+          dot.className = "host-dot offline";
+          label.textContent = "Premiere Bridge Error";
+          detail.textContent = (ctx && ctx.error) || "Could not parse ExtendScript response.";
+          detail.title = detail.textContent;
+          if (announceInStatus) {
+            setStatus(detail.textContent, 0, true);
+          }
+          return;
+        }
 
         if (!ctx.ok) {
           bar.className = "premiere-target-bar warn";
           dot.className = "host-dot warn";
           label.textContent = ctx.sequenceName ? ("Premiere Connected · " + ctx.sequenceName) : "Premiere Connected · Action Needed";
           detail.textContent = ctx.error || "Check Premiere Pro timeline selection.";
+          detail.title = detail.textContent;
           if (announceInStatus) {
             setStatus(ctx.error || "Premiere Pro target not ready.", 0, true);
           }
@@ -525,17 +648,13 @@
           detail.textContent = "In-Out Range: " + formatShortTime(ctx.rangeInSeconds) + " → " + formatShortTime(ctx.rangeOutSeconds) +
             " (" + ctx.durationSeconds.toFixed(1) + "s · " + ioCount + " clip(s))";
         }
+        detail.title = detail.textContent;
 
         if (announceInStatus) {
           setStatus("Target synced: " + detail.textContent, 0, false);
         }
-      } catch (e) {
-        bar.className = "premiere-target-bar warn";
-        dot.className = "host-dot offline";
-        label.textContent = "Premiere Bridge Error";
-        detail.textContent = "Could not parse ExtendScript response.";
       }
-    });
+    );
   }
 
   function renderPresetGrid() {
@@ -943,13 +1062,15 @@
     el("generateBtn").disabled = true;
     setStatus("Inspecting active Premiere Pro timeline...", 12, false);
 
-    csInterface.evalScript('voxGetSequenceContext("' + state.sourceMode + '")', async function (rawCtx) {
-      var cleanupQueue = [];
-      try {
-        var ctx = JSON.parse(rawCtx);
-        if (!ctx.ok) {
-          throw new Error(ctx.error || "Failed to read Premiere Pro timeline.");
-        }
+    evalExtendScriptJson(
+      "voxGetSequenceContext",
+      'voxGetSequenceContext("' + escapeForExtendScriptString(state.sourceMode) + '")',
+      async function (ctx) {
+        var cleanupQueue = [];
+        try {
+          if (!ctx || !ctx.ok) {
+            throw new Error((ctx && ctx.error) || "Failed to read Premiere Pro timeline.");
+          }
 
         inspectPremiereTarget(false);
         var queue = buildExtractionQueue(ctx);

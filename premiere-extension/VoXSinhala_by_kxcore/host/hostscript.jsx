@@ -1,76 +1,204 @@
 /**
- * VoXසිංහල by kxcore — ExtendScript Host Bridge (ES3 Compatible)
+ * VoXSinhala by kxcore - ExtendScript Host Bridge (ES3 Compatible)
  * Runs inside Adobe Premiere Pro's ExtendScript engine.
- * Safe ASCII identifiers; returns JSON strings back to the CEP panel.
+ * Pure ASCII source + guaranteed valid JSON string returns for CEP panel.
  */
+
+function voxEscapeJsonString(str) {
+  var s = String(str);
+  var out = "";
+  var i, ch, code, hex;
+  for (i = 0; i < s.length; i++) {
+    ch = s.charAt(i);
+    if (ch === '"') {
+      out += '\\"';
+    } else if (ch === "\\") {
+      out += "\\\\";
+    } else if (ch === "\b") {
+      out += "\\b";
+    } else if (ch === "\f") {
+      out += "\\f";
+    } else if (ch === "\n") {
+      out += "\\n";
+    } else if (ch === "\r") {
+      out += "\\r";
+    } else if (ch === "\t") {
+      out += "\\t";
+    } else {
+      code = s.charCodeAt(i);
+      if (code < 32 || code === 8232 || code === 8233) {
+        hex = code.toString(16);
+        while (hex.length < 4) hex = "0" + hex;
+        out += "\\u" + hex;
+      } else {
+        out += ch;
+      }
+    }
+  }
+  return '"' + out + '"';
+}
+
+function voxIsArray(val) {
+  if (!val || typeof val !== "object") return false;
+  if (val.constructor === Array) return true;
+  return Object.prototype.toString.call(val) === "[object Array]";
+}
+
+function voxJsonStringify(obj) {
+  var t = typeof obj;
+  if (obj === null || t === "undefined" || t === "function" || t === "unknown") {
+    return "null";
+  }
+  if (t === "boolean") {
+    return obj ? "true" : "false";
+  }
+  if (t === "number") {
+    return isFinite(obj) ? String(obj) : "null";
+  }
+  if (t === "string") {
+    return voxEscapeJsonString(obj);
+  }
+  if (t !== "object") {
+    return voxEscapeJsonString(String(obj));
+  }
+
+  var i, k, v, vt, parts;
+  if (voxIsArray(obj)) {
+    parts = [];
+    for (i = 0; i < obj.length; i++) {
+      v = obj[i];
+      vt = typeof v;
+      if (vt === "undefined" || vt === "function" || vt === "unknown") {
+        parts.push("null");
+      } else {
+        parts.push(voxJsonStringify(v));
+      }
+    }
+    return "[" + parts.join(",") + "]";
+  }
+
+  parts = [];
+  for (k in obj) {
+    try {
+      if (Object.prototype.hasOwnProperty.call(obj, k)) {
+        v = obj[k];
+        vt = typeof v;
+        if (vt === "undefined" || vt === "function" || vt === "unknown") {
+          continue;
+        }
+        parts.push(voxEscapeJsonString(String(k)) + ":" + voxJsonStringify(v));
+      }
+    } catch (eProp) {}
+  }
+  return "{" + parts.join(",") + "}";
+}
+
+function voxSafeReturnJson(payload) {
+  try {
+    return voxJsonStringify(payload);
+  } catch (err) {
+    return '{"ok":false,"error":' + voxEscapeJsonString("JSON serialization error: " + String(err)) + "}";
+  }
+}
+
+function voxJsonParse(str) {
+  if (typeof str !== "string") {
+    throw new Error("Expected JSON string, got " + typeof str);
+  }
+  var trimmed = str.replace(/^\uFEFF/, "").replace(/^[\s\u00A0]+|[\s\u00A0]+$/g, "");
+  if (!trimmed) {
+    throw new Error("Empty JSON string.");
+  }
+  if (typeof JSON !== "undefined" && typeof JSON.parse === "function") {
+    return JSON.parse(trimmed);
+  }
+  return eval("(" + trimmed + ")");
+}
 
 if (typeof JSON === "undefined") {
   JSON = {};
 }
 if (typeof JSON.stringify !== "function") {
-  JSON.stringify = function (obj) {
-    var t = typeof obj;
-    if (t !== "object" || obj === null) {
-      if (t === "string") {
-        return '"' + obj.replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/\n/g, "\\n").replace(/\r/g, "\\r") + '"';
-      }
-      return String(obj);
-    }
-    var n, v, json = [], arr = (obj && obj.constructor === Array);
-    for (n in obj) {
-      if (obj.hasOwnProperty(n)) {
-        v = obj[n];
-        t = typeof v;
-        if (t === "string") {
-          v = '"' + v.replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/\n/g, "\\n").replace(/\r/g, "\\r") + '"';
-        } else if (t === "object" && v !== null) {
-          v = JSON.stringify(v);
-        }
-        json.push((arr ? "" : '"' + n + '":') + String(v));
-      }
-    }
-    return (arr ? "[" : "{") + String(json) + (arr ? "]" : "}");
-  };
+  JSON.stringify = voxJsonStringify;
 }
 if (typeof JSON.parse !== "function") {
   JSON.parse = function (str) {
-    return eval("(" + str + ")");
+    var trimmed = String(str || "").replace(/^\uFEFF/, "").replace(/^[\s\u00A0]+|[\s\u00A0]+$/g, "");
+    return eval("(" + trimmed + ")");
   };
 }
 
 var VOX_TICKS_PER_SEC = 254016000000;
 var VOX_INVALID_TICKS = "-101606400000000";
 
+function voxFiniteNumber(val, fallback) {
+  var n = Number(val);
+  return isFinite(n) ? n : fallback;
+}
+
+function voxGetSequenceDimensions(seq) {
+  var w = 1920;
+  var h = 1080;
+  try {
+    if (seq) {
+      var rawW = Number(seq.frameSizeHorizontal);
+      var rawH = Number(seq.frameSizeVertical);
+      if (isFinite(rawW) && rawW >= 120) w = rawW;
+      if (isFinite(rawH) && rawH >= 120) h = rawH;
+    }
+  } catch (eDim) {}
+  return { width: w, height: h };
+}
+
+function voxGetSequenceFps(seq) {
+  var fps = 25;
+  try {
+    if (seq && seq.timebase) {
+      var tb = parseFloat(seq.timebase);
+      if (isFinite(tb) && tb > 0) {
+        var computed = Math.round((VOX_TICKS_PER_SEC / tb) * 100) / 100;
+        if (isFinite(computed) && computed > 0) fps = computed;
+      }
+    }
+  } catch (eFps) {}
+  return fps;
+}
+
 function voxTicksOrTimeToSeconds(val) {
-  if (val === null || typeof val === "undefined") return NaN;
-  if (typeof val === "object") {
-    if (typeof val.seconds === "number" && !isNaN(val.seconds)) {
-      return val.seconds;
+  try {
+    if (val === null || typeof val === "undefined") return NaN;
+    if (typeof val === "object") {
+      if (typeof val.seconds === "number" && isFinite(val.seconds)) {
+        return val.seconds;
+      }
+      if (typeof val.ticks !== "undefined") {
+        var tkObj = parseFloat(val.ticks);
+        return isFinite(tkObj) ? (tkObj / VOX_TICKS_PER_SEC) : NaN;
+      }
     }
-    if (typeof val.ticks !== "undefined") {
-      var tkObj = parseFloat(val.ticks);
-      return isNaN(tkObj) ? NaN : (tkObj / VOX_TICKS_PER_SEC);
+    if (typeof val === "number") {
+      return isFinite(val) ? val : NaN;
     }
+    var parsed = parseFloat(val);
+    if (!isFinite(parsed)) return NaN;
+    if (Math.abs(parsed) > 10000000) {
+      return parsed / VOX_TICKS_PER_SEC;
+    }
+    return parsed;
+  } catch (eTime) {
+    return NaN;
   }
-  if (typeof val === "number") {
-    return val;
-  }
-  var parsed = parseFloat(val);
-  if (isNaN(parsed)) return NaN;
-  // Large values are Premiere ticks; smaller numbers are already seconds
-  if (Math.abs(parsed) > 10000000) {
-    return parsed / VOX_TICKS_PER_SEC;
-  }
-  return parsed;
 }
 
 function voxIsValidTimeObject(timeObj) {
   if (!timeObj) return false;
-  if (typeof timeObj.ticks !== "undefined" && String(timeObj.ticks) === VOX_INVALID_TICKS) {
-    return false;
-  }
+  try {
+    if (typeof timeObj.ticks !== "undefined" && String(timeObj.ticks) === VOX_INVALID_TICKS) {
+      return false;
+    }
+  } catch (e) {}
   var sec = voxTicksOrTimeToSeconds(timeObj);
-  if (isNaN(sec) || sec < 0 || sec > 8640000) return false;
+  if (isNaN(sec) || !isFinite(sec) || sec < 0 || sec > 8640000) return false;
   return true;
 }
 
@@ -85,7 +213,7 @@ function voxReadSequencePointSeconds(seq, pointType) {
         var rawIn = seq.getInPoint();
         if (String(rawIn) !== VOX_INVALID_TICKS) {
           var sIn = voxTicksOrTimeToSeconds(rawIn);
-          if (!isNaN(sIn) && sIn >= 0 && sIn < 8640000) return sIn;
+          if (!isNaN(sIn) && isFinite(sIn) && sIn >= 0 && sIn < 8640000) return sIn;
         }
       }
     } else {
@@ -97,7 +225,7 @@ function voxReadSequencePointSeconds(seq, pointType) {
         var rawOut = seq.getOutPoint();
         if (String(rawOut) !== VOX_INVALID_TICKS) {
           var sOut = voxTicksOrTimeToSeconds(rawOut);
-          if (!isNaN(sOut) && sOut >= 0 && sOut < 8640000) return sOut;
+          if (!isNaN(sOut) && isFinite(sOut) && sOut >= 0 && sOut < 8640000) return sOut;
         }
       }
     }
@@ -106,38 +234,40 @@ function voxReadSequencePointSeconds(seq, pointType) {
 }
 
 function voxComputeSequenceDurationSeconds(seq) {
-  var endSec = voxTicksOrTimeToSeconds(seq.end);
-  if (!isNaN(endSec) && endSec > 0 && endSec < 8640000) {
-    return endSec;
-  }
   var maxEnd = 0;
-  var t, c, track, clip, cEnd;
-  if (seq.videoTracks) {
-    for (t = 0; t < seq.videoTracks.numTracks; t++) {
-      track = seq.videoTracks[t];
-      if (!track || !track.clips) continue;
-      for (c = 0; c < track.clips.numItems; c++) {
-        clip = track.clips[c];
-        if (clip && clip.end) {
-          cEnd = voxTicksOrTimeToSeconds(clip.end);
-          if (!isNaN(cEnd) && cEnd > maxEnd) maxEnd = cEnd;
+  try {
+    var endSec = voxTicksOrTimeToSeconds(seq.end);
+    if (!isNaN(endSec) && isFinite(endSec) && endSec > 0 && endSec < 8640000) {
+      return endSec;
+    }
+    var t, c, track, clip, cEnd;
+    if (seq.videoTracks) {
+      for (t = 0; t < seq.videoTracks.numTracks; t++) {
+        track = seq.videoTracks[t];
+        if (!track || !track.clips) continue;
+        for (c = 0; c < track.clips.numItems; c++) {
+          clip = track.clips[c];
+          if (clip && clip.end) {
+            cEnd = voxTicksOrTimeToSeconds(clip.end);
+            if (!isNaN(cEnd) && isFinite(cEnd) && cEnd > maxEnd) maxEnd = cEnd;
+          }
         }
       }
     }
-  }
-  if (seq.audioTracks) {
-    for (t = 0; t < seq.audioTracks.numTracks; t++) {
-      track = seq.audioTracks[t];
-      if (!track || !track.clips) continue;
-      for (c = 0; c < track.clips.numItems; c++) {
-        clip = track.clips[c];
-        if (clip && clip.end) {
-          cEnd = voxTicksOrTimeToSeconds(clip.end);
-          if (!isNaN(cEnd) && cEnd > maxEnd) maxEnd = cEnd;
+    if (seq.audioTracks) {
+      for (t = 0; t < seq.audioTracks.numTracks; t++) {
+        track = seq.audioTracks[t];
+        if (!track || !track.clips) continue;
+        for (c = 0; c < track.clips.numItems; c++) {
+          clip = track.clips[c];
+          if (clip && clip.end) {
+            cEnd = voxTicksOrTimeToSeconds(clip.end);
+            if (!isNaN(cEnd) && isFinite(cEnd) && cEnd > maxEnd) maxEnd = cEnd;
+          }
         }
       }
     }
-  }
+  } catch (eDur) {}
   return maxEnd;
 }
 
@@ -146,17 +276,17 @@ function voxComputeSequenceDurationSeconds(seq) {
  */
 function voxPingHost() {
   try {
-    var hasProject = Boolean(app.project);
+    var hasProject = Boolean(typeof app !== "undefined" && app && app.project);
     var seq = hasProject ? app.project.activeSequence : null;
-    return JSON.stringify({
+    return voxSafeReturnJson({
       ok: true,
-      appVersion: app.version || "",
-      projectName: hasProject ? (app.project.name || "Untitled") : "",
+      appVersion: (typeof app !== "undefined" && app && app.version) ? String(app.version) : "",
+      projectName: hasProject ? String(app.project.name || "Untitled") : "",
       hasSequence: Boolean(seq),
-      sequenceName: seq ? seq.name : ""
+      sequenceName: seq ? String(seq.name || "") : ""
     });
   } catch (err) {
-    return JSON.stringify({ ok: false, error: String(err) });
+    return voxSafeReturnJson({ ok: false, error: String(err) });
   }
 }
 
@@ -168,8 +298,8 @@ function voxPingHost() {
  */
 function voxGetSequenceContext(sourceMode) {
   try {
-    if (!app.project) {
-      return JSON.stringify({
+    if (typeof app === "undefined" || !app || !app.project) {
+      return voxSafeReturnJson({
         ok: false,
         errorCode: "NO_PROJECT",
         error: "No Premiere Pro project is open."
@@ -177,35 +307,36 @@ function voxGetSequenceContext(sourceMode) {
     }
 
     if (!app.project.activeSequence) {
-      return JSON.stringify({
+      return voxSafeReturnJson({
         ok: false,
         errorCode: "NO_SEQUENCE",
-        projectName: app.project.name || "",
+        projectName: String(app.project.name || ""),
         error: "No active sequence open in Premiere Pro. Open a sequence first."
       });
     }
 
     var seq = app.project.activeSequence;
-    var projectName = app.project.name || "Premiere Project";
-    var fps = 25;
-    if (seq.timebase) {
-      var tb = parseFloat(seq.timebase);
-      if (tb > 0) {
-        fps = Math.round((VOX_TICKS_PER_SEC / tb) * 100) / 100;
-      }
-    }
+    var projectName = String(app.project.name || "Premiere Project");
+    var sequenceName = String(seq.name || "Sequence");
+    var fps = voxGetSequenceFps(seq);
+    var dims = voxGetSequenceDimensions(seq);
 
     if (sourceMode === "selected_clips" || sourceMode === "selected_clip") {
-      var selection = seq.getSelection ? seq.getSelection() : [];
+      var selection = [];
+      try {
+        selection = (typeof seq.getSelection === "function") ? (seq.getSelection() || []) : [];
+      } catch (eSel) {
+        selection = [];
+      }
       if (!selection || selection.length === 0) {
-        return JSON.stringify({
+        return voxSafeReturnJson({
           ok: false,
           mode: "selected_clips",
           errorCode: "NO_CLIP_SELECTED",
           projectName: projectName,
-          sequenceName: seq.name,
+          sequenceName: sequenceName,
           fps: fps,
-          error: "No clip selected on timeline '" + seq.name + "'. Select clip(s) or switch to Selected Sequence / In-Out Range."
+          error: "No clip selected on timeline '" + sequenceName + "'. Select clip(s) or switch to Selected Sequence / In-Out Range."
         });
       }
 
@@ -219,7 +350,7 @@ function voxGetSequenceContext(sourceMode) {
 
         var mPath = "";
         try {
-          mPath = item.projectItem.getMediaPath ? (item.projectItem.getMediaPath() || "") : "";
+          mPath = item.projectItem.getMediaPath ? String(item.projectItem.getMediaPath() || "") : "";
         } catch (mpErr) {
           mPath = "";
         }
@@ -229,43 +360,47 @@ function voxGetSequenceContext(sourceMode) {
           continue;
         }
 
-        var sIn = item.inPoint ? voxTicksOrTimeToSeconds(item.inPoint) : 0;
-        var sOut = item.outPoint ? voxTicksOrTimeToSeconds(item.outPoint) : 0;
-        var tlStart = item.start ? voxTicksOrTimeToSeconds(item.start) : 0;
-        var tlEnd = item.end ? voxTicksOrTimeToSeconds(item.end) : 0;
-        var dur = Math.max(0.1, (!isNaN(tlEnd) && !isNaN(tlStart) && tlEnd > tlStart) ? (tlEnd - tlStart) : (sOut - sIn));
+        var sIn = item.inPoint ? voxFiniteNumber(voxTicksOrTimeToSeconds(item.inPoint), 0) : 0;
+        var sOut = item.outPoint ? voxFiniteNumber(voxTicksOrTimeToSeconds(item.outPoint), 0) : 0;
+        var tlStart = item.start ? voxFiniteNumber(voxTicksOrTimeToSeconds(item.start), 0) : 0;
+        var tlEnd = item.end ? voxFiniteNumber(voxTicksOrTimeToSeconds(item.end), 0) : 0;
+        var rawDur = (tlEnd > tlStart) ? (tlEnd - tlStart) : (sOut > sIn ? (sOut - sIn) : 0.1);
+        var dur = Math.max(0.1, voxFiniteNumber(rawDur, 0.1));
+        if (tlEnd <= tlStart) {
+          tlEnd = tlStart + dur;
+        }
 
         var key = mPath + "|" + tlStart.toFixed(3) + "|" + tlEnd.toFixed(3);
-        var mType = item.mediaType || "";
+        var mType = String(item.mediaType || "");
+        var itemName = String(item.name || "Clip");
 
         if (!dedupMap[key]) {
           dedupMap[key] = {
-            clipName: item.name,
+            clipName: itemName,
             mediaType: mType,
             mediaPath: mPath,
-            sourceInSeconds: isNaN(sIn) ? 0 : sIn,
-            sourceOutSeconds: isNaN(sOut) ? dur : sOut,
-            extractStartSeconds: isNaN(sIn) ? 0 : sIn,
+            sourceInSeconds: sIn,
+            sourceOutSeconds: sOut > sIn ? sOut : (sIn + dur),
+            extractStartSeconds: sIn,
             extractDurationSeconds: dur,
             durationSeconds: dur,
-            timelineStartSeconds: isNaN(tlStart) ? 0 : tlStart,
-            timelineEndSeconds: isNaN(tlEnd) ? dur : tlEnd
+            timelineStartSeconds: tlStart,
+            timelineEndSeconds: tlEnd
           };
           rawSelected.push(dedupMap[key]);
         } else if (mType === "Audio") {
-          // Prefer audio track item bounds when V+A linked clips are both selected
           dedupMap[key].mediaType = "Audio";
-          dedupMap[key].clipName = item.name;
+          dedupMap[key].clipName = itemName;
         }
       }
 
       if (rawSelected.length === 0) {
-        return JSON.stringify({
+        return voxSafeReturnJson({
           ok: false,
           mode: "selected_clips",
           errorCode: "NO_MEDIA_PATH",
           projectName: projectName,
-          sequenceName: seq.name,
+          sequenceName: sequenceName,
           fps: fps,
           error: offlineCount > 0
             ? "Selected item has no extractable media file (nested sequence, graphic, or offline clip)."
@@ -280,23 +415,23 @@ function voxGetSequenceContext(sourceMode) {
       var primary = rawSelected[0];
       var totalSelectedDur = 0;
       for (var k = 0; k < rawSelected.length; k++) {
-        totalSelectedDur += rawSelected[k].durationSeconds;
+        totalSelectedDur += voxFiniteNumber(rawSelected[k].durationSeconds, 0);
       }
 
-      return JSON.stringify({
+      return voxSafeReturnJson({
         ok: true,
         mode: "selected_clips",
         projectName: projectName,
-        sequenceName: seq.name,
+        sequenceName: sequenceName,
         fps: fps,
-        frameWidth: Number(seq.frameSizeHorizontal) || 1920,
-        frameHeight: Number(seq.frameSizeVertical) || 1080,
+        frameWidth: dims.width,
+        frameHeight: dims.height,
         selectedCount: rawSelected.length,
         clipName: primary.clipName,
         mediaPath: primary.mediaPath,
         sourceInSeconds: primary.sourceInSeconds,
         sourceOutSeconds: primary.sourceOutSeconds,
-        durationSeconds: Math.max(0.1, totalSelectedDur),
+        durationSeconds: Math.max(0.1, voxFiniteNumber(totalSelectedDur, 0.1)),
         timelineStartSeconds: primary.timelineStartSeconds,
         timelineEndSeconds: rawSelected[rawSelected.length - 1].timelineEndSeconds,
         selectedClips: rawSelected
@@ -304,7 +439,7 @@ function voxGetSequenceContext(sourceMode) {
     }
 
     // Selected Sequence or In-Out Range mode
-    var seqTotalDur = voxComputeSequenceDurationSeconds(seq);
+    var seqTotalDur = voxFiniteNumber(voxComputeSequenceDurationSeconds(seq), 0);
     var seqIn = 0;
     var seqOut = seqTotalDur;
     var resolvedMode = sourceMode === "in_out_range" ? "in_out_range" : "selected_sequence";
@@ -313,19 +448,19 @@ function voxGetSequenceContext(sourceMode) {
     if (resolvedMode === "in_out_range") {
       var inPt = voxReadSequencePointSeconds(seq, "in");
       var outPt = voxReadSequencePointSeconds(seq, "out");
-      var hasIn = !isNaN(inPt);
-      var hasOut = !isNaN(outPt);
+      var hasIn = !isNaN(inPt) && isFinite(inPt);
+      var hasOut = !isNaN(outPt) && isFinite(outPt);
 
       if (hasIn && hasOut) {
         if (outPt <= inPt) {
-          return JSON.stringify({
+          return voxSafeReturnJson({
             ok: false,
             mode: "in_out_range",
             errorCode: "INVALID_IN_OUT_RANGE",
             projectName: projectName,
-            sequenceName: seq.name,
+            sequenceName: sequenceName,
             fps: fps,
-            error: "Out point must be after In point on sequence '" + seq.name + "'."
+            error: "Out point must be after In point on sequence '" + sequenceName + "'."
           });
         }
         seqIn = inPt;
@@ -340,14 +475,14 @@ function voxGetSequenceContext(sourceMode) {
         seqOut = outPt;
         inOutState = "start_to_out";
       } else {
-        return JSON.stringify({
+        return voxSafeReturnJson({
           ok: false,
           mode: "in_out_range",
           errorCode: "NO_IN_OUT_RANGE",
           projectName: projectName,
-          sequenceName: seq.name,
+          sequenceName: sequenceName,
           fps: fps,
-          error: "No In/Out range marked on '" + seq.name + "'. Press I and O on the timeline, or switch to Selected Sequence."
+          error: "No In/Out range marked on '" + sequenceName + "'. Press I and O on the timeline, or switch to Selected Sequence."
         });
       }
     }
@@ -356,14 +491,22 @@ function voxGetSequenceContext(sourceMode) {
     if (seq.audioTracks && seq.audioTracks.numTracks > 0) {
       for (var t = 0; t < seq.audioTracks.numTracks; t++) {
         var track = seq.audioTracks[t];
-        if (!track || track.isMuted()) continue;
+        if (!track) continue;
+        var muted = false;
+        try {
+          muted = (typeof track.isMuted === "function") ? Boolean(track.isMuted()) : Boolean(track.isMuted);
+        } catch (eMute) {
+          muted = false;
+        }
+        if (muted || !track.clips) continue;
+
         for (var c = 0; c < track.clips.numItems; c++) {
           var clip = track.clips[c];
           if (!clip || !clip.projectItem) continue;
 
           var clipPath = "";
           try {
-            clipPath = clip.projectItem.getMediaPath ? (clip.projectItem.getMediaPath() || "") : "";
+            clipPath = clip.projectItem.getMediaPath ? String(clip.projectItem.getMediaPath() || "") : "";
           } catch (cpErr) {
             clipPath = "";
           }
@@ -371,28 +514,28 @@ function voxGetSequenceContext(sourceMode) {
 
           var cStart = voxTicksOrTimeToSeconds(clip.start);
           var cEnd = voxTicksOrTimeToSeconds(clip.end);
-          var cIn = clip.inPoint ? voxTicksOrTimeToSeconds(clip.inPoint) : 0;
-          var cOut = clip.outPoint ? voxTicksOrTimeToSeconds(clip.outPoint) : (cEnd - cStart);
+          var cIn = clip.inPoint ? voxFiniteNumber(voxTicksOrTimeToSeconds(clip.inPoint), 0) : 0;
+          var cOut = clip.outPoint ? voxFiniteNumber(voxTicksOrTimeToSeconds(clip.outPoint), cEnd - cStart) : (cEnd - cStart);
 
-          if (!isNaN(cStart) && !isNaN(cEnd) && cEnd > seqIn && cStart < seqOut) {
+          if (isFinite(cStart) && isFinite(cEnd) && cEnd > seqIn && cStart < seqOut) {
             var overlapStart = Math.max(seqIn, cStart);
             var overlapEnd = Math.min(seqOut, cEnd);
             var overlapDur = overlapEnd - overlapStart;
-            if (overlapDur < 0.05) continue;
+            if (!isFinite(overlapDur) || overlapDur < 0.05) continue;
 
-            var extractStart = Math.max(0, (isNaN(cIn) ? 0 : cIn) + (overlapStart - cStart));
+            var extractStart = Math.max(0, cIn + (overlapStart - cStart));
             audioSegments.push({
               trackIndex: t,
-              clipName: clip.name,
+              clipName: String(clip.name || "Audio Clip"),
               mediaPath: clipPath,
               clipStartSeconds: cStart,
               clipEndSeconds: cEnd,
-              sourceInSeconds: isNaN(cIn) ? 0 : cIn,
-              sourceOutSeconds: isNaN(cOut) ? overlapDur : cOut,
-              extractStartSeconds: extractStart,
-              extractDurationSeconds: overlapDur,
-              timelineStartSeconds: overlapStart,
-              timelineEndSeconds: overlapEnd
+              sourceInSeconds: cIn,
+              sourceOutSeconds: isFinite(cOut) ? cOut : overlapDur,
+              extractStartSeconds: voxFiniteNumber(extractStart, 0),
+              extractDurationSeconds: voxFiniteNumber(overlapDur, 0.1),
+              timelineStartSeconds: voxFiniteNumber(overlapStart, 0),
+              timelineEndSeconds: voxFiniteNumber(overlapEnd, overlapStart + 0.1)
             });
           }
         }
@@ -404,38 +547,38 @@ function voxGetSequenceContext(sourceMode) {
     });
 
     if (audioSegments.length === 0) {
-      return JSON.stringify({
+      return voxSafeReturnJson({
         ok: false,
         mode: resolvedMode,
         errorCode: "NO_AUDIO_IN_RANGE",
         projectName: projectName,
-        sequenceName: seq.name,
+        sequenceName: sequenceName,
         fps: fps,
-        rangeInSeconds: seqIn,
-        rangeOutSeconds: seqOut,
-        durationSeconds: Math.max(0.1, seqOut - seqIn),
+        rangeInSeconds: voxFiniteNumber(seqIn, 0),
+        rangeOutSeconds: voxFiniteNumber(seqOut, 0),
+        durationSeconds: Math.max(0.1, voxFiniteNumber(seqOut - seqIn, 0.1)),
         error: "No unmuted audio clips with valid media files found in " +
-          (resolvedMode === "in_out_range" ? "the marked In-Out range." : "sequence '" + seq.name + "'.")
+          (resolvedMode === "in_out_range" ? "the marked In-Out range." : "sequence '" + sequenceName + "'.")
       });
     }
 
-    return JSON.stringify({
+    return voxSafeReturnJson({
       ok: true,
       mode: resolvedMode,
       inOutState: inOutState,
       projectName: projectName,
-      sequenceName: seq.name,
+      sequenceName: sequenceName,
       fps: fps,
-      frameWidth: Number(seq.frameSizeHorizontal) || 1920,
-      frameHeight: Number(seq.frameSizeVertical) || 1080,
-      rangeInSeconds: seqIn,
-      rangeOutSeconds: seqOut,
-      durationSeconds: Math.max(0.1, seqOut - seqIn),
-      timelineStartSeconds: seqIn,
+      frameWidth: dims.width,
+      frameHeight: dims.height,
+      rangeInSeconds: voxFiniteNumber(seqIn, 0),
+      rangeOutSeconds: voxFiniteNumber(seqOut, 0),
+      durationSeconds: Math.max(0.1, voxFiniteNumber(seqOut - seqIn, 0.1)),
+      timelineStartSeconds: voxFiniteNumber(seqIn, 0),
       audioSegments: audioSegments
     });
   } catch (err) {
-    return JSON.stringify({
+    return voxSafeReturnJson({
       ok: false,
       errorCode: "EXTENDSCRIPT_ERROR",
       error: "ExtendScript error reading sequence context: " + String(err)
@@ -448,8 +591,8 @@ function voxGetSequenceContext(sourceMode) {
  */
 function voxGetSequenceDisplayInfo() {
   try {
-    if (!app.project || !app.project.activeSequence) {
-      return JSON.stringify({
+    if (typeof app === "undefined" || !app || !app.project || !app.project.activeSequence) {
+      return voxSafeReturnJson({
         ok: false,
         frameWidth: 1920,
         frameHeight: 1080,
@@ -458,21 +601,24 @@ function voxGetSequenceDisplayInfo() {
       });
     }
     var seq = app.project.activeSequence;
-    var fps = 25;
-    if (seq.timebase) {
-      var tb = parseFloat(seq.timebase);
-      if (tb > 0) fps = Math.round((VOX_TICKS_PER_SEC / tb) * 100) / 100;
-    }
-    return JSON.stringify({
+    var dims = voxGetSequenceDimensions(seq);
+    var fps = voxGetSequenceFps(seq);
+    return voxSafeReturnJson({
       ok: true,
-      sequenceName: seq.name,
-      frameWidth: Number(seq.frameSizeHorizontal) || 1920,
-      frameHeight: Number(seq.frameSizeVertical) || 1080,
+      sequenceName: String(seq.name || "Sequence"),
+      frameWidth: dims.width,
+      frameHeight: dims.height,
       fps: fps,
-      videoTrackCount: seq.videoTracks ? seq.videoTracks.numTracks : 0
+      videoTrackCount: seq.videoTracks ? Number(seq.videoTracks.numTracks) : 0
     });
   } catch (err) {
-    return JSON.stringify({ ok: false, frameWidth: 1920, frameHeight: 1080, fps: 25, error: String(err) });
+    return voxSafeReturnJson({
+      ok: false,
+      frameWidth: 1920,
+      frameHeight: 1080,
+      fps: 25,
+      error: String(err)
+    });
   }
 }
 
@@ -743,8 +889,8 @@ function voxFindPlacedTrackItem(track, projItem, startSec) {
  */
 function voxClearAnimatedCaptions() {
   try {
-    if (!app.project || !app.project.activeSequence) {
-      return JSON.stringify({ ok: false, error: "No active sequence open in Premiere Pro." });
+    if (typeof app === "undefined" || !app || !app.project || !app.project.activeSequence) {
+      return voxSafeReturnJson({ ok: false, error: "No active sequence open in Premiere Pro." });
     }
     var seq = app.project.activeSequence;
     var res = voxRemoveExistingCaptionClips(seq);
@@ -753,9 +899,9 @@ function voxClearAnimatedCaptions() {
       var pos = seq.getPlayerPosition();
       if (pos) seq.setPlayerPosition(pos.ticks);
     } catch (eRef) {}
-    return JSON.stringify({ ok: true, removedCount: res.removed });
+    return voxSafeReturnJson({ ok: true, removedCount: voxFiniteNumber(res.removed, 0) });
   } catch (err) {
-    return JSON.stringify({ ok: false, error: String(err) });
+    return voxSafeReturnJson({ ok: false, error: String(err) });
   }
 }
 
@@ -767,29 +913,40 @@ function voxClearAnimatedCaptions() {
  */
 function voxSyncAnimatedCaptions(clipsJson) {
   try {
-    if (!app.project || !app.project.activeSequence) {
-      return JSON.stringify({
+    if (typeof app === "undefined" || !app || !app.project || !app.project.activeSequence) {
+      return voxSafeReturnJson({
         ok: false,
         error: "No active sequence open in Premiere Pro."
       });
     }
 
-    var clips = JSON.parse(clipsJson);
-    var seq = app.project.activeSequence;
+    var clips;
+    try {
+      clips = voxJsonParse(clipsJson);
+    } catch (parseErr) {
+      return voxSafeReturnJson({
+        ok: false,
+        error: "Invalid caption frame payload: " + String(parseErr)
+      });
+    }
+    if (!voxIsArray(clips)) {
+      clips = [];
+    }
 
+    var seq = app.project.activeSequence;
     var prevCleanup = voxRemoveExistingCaptionClips(seq);
     var bin = voxResetCaptionBin("VoXSinhala_Captions");
 
-    if (!clips || clips.length === 0) {
+    if (clips.length === 0) {
       try {
         var emptyPos = seq.getPlayerPosition();
         if (emptyPos) seq.setPlayerPosition(emptyPos.ticks);
       } catch (e0) {}
-      return JSON.stringify({
+      return voxSafeReturnJson({
         ok: true,
         placedCount: 0,
-        removedCount: prevCleanup.removed,
-        sequenceName: seq.name,
+        removedCount: voxFiniteNumber(prevCleanup.removed, 0),
+        sequenceName: String(seq.name || "Sequence"),
         note: "Cleared VoXSinhala caption track."
       });
     }
@@ -798,53 +955,51 @@ function voxSyncAnimatedCaptions(clipsJson) {
     seq = app.project.activeSequence;
     var targetTrack = trackInfo.track;
     if (!targetTrack) {
-      return JSON.stringify({
+      return voxSafeReturnJson({
         ok: false,
         error: "Could not locate or create a dedicated Video Track for captions."
       });
     }
 
-    // Batch import all PNG frames at once
     var importPaths = [];
     for (var i = 0; i < clips.length; i++) {
       if (clips[i] && clips[i].pngPath) {
-        importPaths.push(clips[i].pngPath);
+        importPaths.push(String(clips[i].pngPath));
       }
     }
     if (importPaths.length === 0) {
-      return JSON.stringify({ ok: false, error: "No rendered caption frames provided." });
+      return voxSafeReturnJson({ ok: false, error: "No rendered caption frames provided." });
     }
 
     var imported = app.project.importFiles(importPaths, true, bin, false);
     if (!imported) {
-      return JSON.stringify({ ok: false, error: "Premiere Pro failed to import rendered caption PNGs." });
+      return voxSafeReturnJson({ ok: false, error: "Premiere Pro failed to import rendered caption PNGs." });
     }
 
-    // Index imported items by lowercased path and name
     var itemByPath = {};
     var itemByName = {};
     for (var b = 0; b < bin.children.numItems; b++) {
       var child = bin.children[b];
       if (!child) continue;
       if (child.name) {
-        itemByName[child.name.toLowerCase()] = child;
+        itemByName[String(child.name).toLowerCase()] = child;
       }
       try {
         if (child.getMediaPath) {
           var mp = child.getMediaPath();
-          if (mp) itemByPath[mp.toLowerCase()] = child;
+          if (mp) itemByPath[String(mp).toLowerCase()] = child;
         }
       } catch (ePath) {}
     }
 
-    // Ensure chronological placement so trimming trackItem.end never collides with the next frame
     clips.sort(function (a, b) {
-      return (Number(a.startSeconds) || 0) - (Number(b.startSeconds) || 0);
+      return voxFiniteNumber(a && a.startSeconds, 0) - voxFiniteNumber(b && b.startSeconds, 0);
     });
 
     var placedCount = 0;
     for (var k = 0; k < clips.length; k++) {
       var spec = clips[k];
+      if (!spec) continue;
       var pKey = String(spec.pngPath || "").toLowerCase();
       var projItem = itemByPath[pKey];
       if (!projItem) {
@@ -853,8 +1008,8 @@ function voxSyncAnimatedCaptions(clipsJson) {
       }
       if (!projItem) continue;
 
-      var startSec = Math.max(0, Number(spec.startSeconds) || 0);
-      var endSec = Math.max(startSec + 0.08, Number(spec.endSeconds) || (startSec + 1.0));
+      var startSec = Math.max(0, voxFiniteNumber(spec.startSeconds, 0));
+      var endSec = Math.max(startSec + 0.08, voxFiniteNumber(spec.endSeconds, startSec + 1.0));
 
       targetTrack.overwriteClip(projItem, startSec);
 
@@ -866,14 +1021,13 @@ function voxSyncAnimatedCaptions(clipsJson) {
           placedItem.end = endTime;
         } catch (eEnd) {}
         try {
-          placedItem.name = spec.id || ("VOXCAP_" + (k + 1));
+          placedItem.name = spec.id ? String(spec.id) : ("VOXCAP_" + (k + 1));
         } catch (eName) {}
         voxApplyClipMotionKeyframes(placedItem, spec);
         placedCount++;
       }
     }
 
-    // Refresh Program Monitor frame immediately
     try {
       var curPos = seq.getPlayerPosition();
       if (curPos) {
@@ -881,17 +1035,18 @@ function voxSyncAnimatedCaptions(clipsJson) {
       }
     } catch (eRefresh) {}
 
-    return JSON.stringify({
+    var resolvedTrackName = String(targetTrack.name || ("V" + (trackInfo.trackIndex + 1)));
+    return voxSafeReturnJson({
       ok: true,
       placedCount: placedCount,
-      removedCount: prevCleanup.removed,
-      trackIndex: trackInfo.trackIndex,
-      trackName: targetTrack.name || ("V" + (trackInfo.trackIndex + 1)),
-      sequenceName: seq.name,
-      note: "Synced " + placedCount + " animated caption clip(s) to " + (targetTrack.name || ("V" + (trackInfo.trackIndex + 1))) + "."
+      removedCount: voxFiniteNumber(prevCleanup.removed, 0),
+      trackIndex: voxFiniteNumber(trackInfo.trackIndex, 0),
+      trackName: resolvedTrackName,
+      sequenceName: String(seq.name || "Sequence"),
+      note: "Synced " + placedCount + " animated caption clip(s) to " + resolvedTrackName + "."
     });
   } catch (err) {
-    return JSON.stringify({
+    return voxSafeReturnJson({
       ok: false,
       error: "Failed to sync animated captions: " + String(err)
     });
@@ -899,13 +1054,13 @@ function voxSyncAnimatedCaptions(clipsJson) {
 }
 
 /**
- * Imports the generated Sinhala .srt file into the project bin and attaches it
+ * Imports the generated .srt file into the project bin and attaches it
  * to the active sequence caption track (or top video track fallback).
  */
 function voxApplyCaptionsToTimeline(srtFilePath, startOffsetSeconds, styleSummaryJson) {
   try {
-    if (!app.project || !app.project.activeSequence) {
-      return JSON.stringify({
+    if (typeof app === "undefined" || !app || !app.project || !app.project.activeSequence) {
+      return voxSafeReturnJson({
         ok: false,
         error: "No active sequence open in Premiere Pro."
       });
@@ -913,19 +1068,20 @@ function voxApplyCaptionsToTimeline(srtFilePath, startOffsetSeconds, styleSummar
 
     var seq = app.project.activeSequence;
     var bin = voxGetOrCreateBin("VoXSinhala_Captions");
+    var srtPathStr = String(srtFilePath || "");
 
-    var importOk = app.project.importFiles([srtFilePath], true, bin, false);
+    var importOk = app.project.importFiles([srtPathStr], true, bin, false);
     if (!importOk) {
-      return JSON.stringify({
+      return voxSafeReturnJson({
         ok: false,
-        error: "Premiere Pro could not import SRT file: " + srtFilePath
+        error: "Premiere Pro could not import SRT file: " + srtPathStr
       });
     }
 
     var srtItem = null;
     for (var i = bin.children.numItems - 1; i >= 0; i--) {
       var candidate = bin.children[i];
-      if (candidate && candidate.getMediaPath && candidate.getMediaPath().toLowerCase() === srtFilePath.toLowerCase()) {
+      if (candidate && candidate.getMediaPath && String(candidate.getMediaPath()).toLowerCase() === srtPathStr.toLowerCase()) {
         srtItem = candidate;
         break;
       }
@@ -935,7 +1091,7 @@ function voxApplyCaptionsToTimeline(srtFilePath, startOffsetSeconds, styleSummar
     }
 
     var offsetTime = new Time();
-    offsetTime.seconds = parseFloat(startOffsetSeconds) || 0;
+    offsetTime.seconds = voxFiniteNumber(parseFloat(startOffsetSeconds), 0);
 
     var attachedToCaptionTrack = false;
     var methodNote = "";
@@ -944,7 +1100,7 @@ function voxApplyCaptionsToTimeline(srtFilePath, startOffsetSeconds, styleSummar
       try {
         seq.createCaptionTrack(srtItem, offsetTime.ticks);
         attachedToCaptionTrack = true;
-        methodNote = "Created native Caption Track on sequence '" + seq.name + "'.";
+        methodNote = "Created native Caption Track on sequence '" + String(seq.name || "Sequence") + "'.";
       } catch (capErr) {
         methodNote = "seq.createCaptionTrack fallback triggered: " + String(capErr);
       }
@@ -955,22 +1111,22 @@ function voxApplyCaptionsToTimeline(srtFilePath, startOffsetSeconds, styleSummar
         var topTrack = seq.videoTracks[seq.videoTracks.numTracks - 1];
         topTrack.insertClip(srtItem, offsetTime.seconds);
         attachedToCaptionTrack = true;
-        methodNote = "Inserted SRT caption clip onto top video track (" + topTrack.name + ").";
+        methodNote = "Inserted SRT caption clip onto top video track (" + String(topTrack.name || "Track") + ").";
       } catch (insErr) {
         methodNote = "Imported SRT into 'VoXSinhala_Captions' bin. Drag onto Caption track manually if prompted (" + String(insErr) + ").";
       }
     }
 
-    return JSON.stringify({
+    return voxSafeReturnJson({
       ok: true,
       attachedToCaptionTrack: attachedToCaptionTrack,
-      sequenceName: seq.name,
+      sequenceName: String(seq.name || "Sequence"),
       binName: "VoXSinhala_Captions",
-      srtFilePath: srtFilePath,
+      srtFilePath: srtPathStr,
       note: methodNote || "SRT imported into 'VoXSinhala_Captions' bin."
     });
   } catch (err) {
-    return JSON.stringify({
+    return voxSafeReturnJson({
       ok: false,
       error: "Failed to apply captions to timeline: " + String(err)
     });
@@ -984,20 +1140,24 @@ function voxApplyCaptionsToTimeline(srtFilePath, startOffsetSeconds, styleSummar
  */
 function voxApplyStyledMogrt(mogrtPath, segmentsJson, targetVideoTrackIndex) {
   try {
-    var seq = app.project.activeSequence;
-    if (!seq) {
-      return JSON.stringify({ ok: false, error: "No active sequence." });
+    if (typeof app === "undefined" || !app || !app.project || !app.project.activeSequence) {
+      return voxSafeReturnJson({ ok: false, error: "No active sequence." });
     }
-    var segments = eval("(" + segmentsJson + ")");
+    var seq = app.project.activeSequence;
+    var segments = voxJsonParse(segmentsJson);
+    if (!voxIsArray(segments)) {
+      return voxSafeReturnJson({ ok: false, error: "Invalid segments JSON array." });
+    }
     var trackIdx = typeof targetVideoTrackIndex === "number" ? targetVideoTrackIndex : 1;
     var created = 0;
 
     for (var i = 0; i < segments.length; i++) {
       var seg = segments[i];
+      if (!seg) continue;
       var startTime = new Time();
-      startTime.seconds = seg.start;
+      startTime.seconds = voxFiniteNumber(seg.start, 0);
       var endTime = new Time();
-      endTime.seconds = seg.end;
+      endTime.seconds = Math.max(startTime.seconds + 0.1, voxFiniteNumber(seg.end, startTime.seconds + 1.0));
 
       var trackItem = seq.importMGT(mogrtPath, startTime.ticks, trackIdx, 0);
       if (trackItem) {
@@ -1007,7 +1167,7 @@ function voxApplyStyledMogrt(mogrtPath, segmentsJson, targetVideoTrackIndex) {
           for (var p = 0; p < mgtComp.properties.numItems; p++) {
             var prop = mgtComp.properties[p];
             if (prop.displayName === "Source Text" || prop.displayName === "Caption Text") {
-              prop.setValue(seg.text, true);
+              prop.setValue(String(seg.text || ""), true);
             }
           }
         }
@@ -1015,13 +1175,13 @@ function voxApplyStyledMogrt(mogrtPath, segmentsJson, targetVideoTrackIndex) {
       }
     }
 
-    return JSON.stringify({
+    return voxSafeReturnJson({
       ok: true,
       createdClips: created,
       trackIndex: trackIdx
     });
   } catch (err) {
-    return JSON.stringify({
+    return voxSafeReturnJson({
       ok: false,
       error: "MOGRT apply error: " + String(err)
     });

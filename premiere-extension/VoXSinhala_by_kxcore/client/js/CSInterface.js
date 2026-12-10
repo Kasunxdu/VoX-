@@ -53,7 +53,14 @@ CSInterface.prototype.addEventListener = function (type, listener, obj) {
 
 CSInterface.prototype.getHostEnvironment = function () {
   if (window.__adobe_cep__) {
-    return JSON.parse(window.__adobe_cep__.getHostEnvironment());
+    var raw = window.__adobe_cep__.getHostEnvironment();
+    try {
+      return JSON.parse(raw);
+    } catch (e) {
+      if (typeof console !== "undefined" && console.error) {
+        console.error("[VoXSinhala CSInterface] Failed to parse getHostEnvironment raw response:", raw, e);
+      }
+    }
   }
   return { appName: "PPRO", appVersion: "24.0" };
 };

@@ -157,8 +157,20 @@ export default function App() {
       }
 
       cep.evalScript(`voxGetSequenceContext("${mode}")`, (raw) => {
+        const rawPreview =
+          raw == null
+            ? "<null/undefined>"
+            : String(raw).trim()
+            ? String(raw).trim().slice(0, 220)
+            : "<empty>";
         try {
-          const ctx = JSON.parse(raw);
+          if (typeof raw !== "string" || !raw.replace(/^\uFEFF/, "").trim()) {
+            throw new Error("Empty or non-string response");
+          }
+          const ctx = JSON.parse(raw.replace(/^\uFEFF/, "").trim());
+          if (!ctx || typeof ctx !== "object") {
+            throw new Error("Expected JSON object");
+          }
           if (!ctx.ok) {
             setPremiereTarget({
               hostConnected: true,
@@ -201,13 +213,23 @@ export default function App() {
             setStatusIsError(false);
             setStatusMessage(`Target synced: ${detailText}`);
           }
-        } catch {
+        } catch (err) {
+          console.error(
+            "[VoXSinhala Bridge] Failed to parse voxGetSequenceContext response. Raw:",
+            raw,
+            err
+          );
+          const errMsg = `Could not parse ExtendScript response. Raw: ${rawPreview}`;
           setPremiereTarget({
             hostConnected: true,
             status: "warn",
             label: "Premiere Bridge Error",
-            detail: "Could not read ExtendScript response.",
+            detail: errMsg,
           });
+          if (announce) {
+            setStatusIsError(true);
+            setStatusMessage(errMsg);
+          }
         }
       });
     },
