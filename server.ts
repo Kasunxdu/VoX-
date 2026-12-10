@@ -4,6 +4,10 @@ import path from "path";
 import { fileURLToPath } from "url";
 import dotenv from "dotenv";
 import { GoogleGenAI, Type } from "@google/genai";
+import {
+  DEFAULT_GEMINI_MODEL,
+  normalizeGeminiModelId,
+} from "./src/data/models.ts";
 
 dotenv.config();
 
@@ -78,7 +82,7 @@ async function startServer() {
   });
 
   // Live Gemini connection test
-  app.post("/api/test-connection", async (_req, res) => {
+  app.post("/api/test-connection", async (req, res) => {
     const ai = getGeminiClient();
     if (!ai) {
       return res.status(400).json({
@@ -87,14 +91,16 @@ async function startServer() {
       });
     }
 
+    const testModel = normalizeGeminiModelId(req.body?.model || DEFAULT_GEMINI_MODEL);
+
     try {
       const response = await ai.models.generateContent({
-        model: "gemini-4-hydrogen",
+        model: testModel,
         contents: "Reply with OK only.",
       });
       res.json({
         ok: true,
-        model: "gemini-4-hydrogen",
+        model: testModel,
         reply: (response.text ?? "OK").trim(),
       });
     } catch (err: unknown) {
@@ -118,7 +124,7 @@ async function startServer() {
       mimeType,
       wordsPerGroup = 3,
       cleanFillers = true,
-      model = "gemini-4-hydrogen",
+      model = DEFAULT_GEMINI_MODEL,
       language = "si",
     } = req.body ?? {};
     if (!audioBase64 || typeof audioBase64 !== "string") {
@@ -126,8 +132,7 @@ async function startServer() {
     }
 
     const lang: CaptionLang = language === "en" || language === "ta" ? language : "si";
-    const allowedModels = new Set(["gemini-4-hydrogen", "gemini-3.5-transcribe"]);
-    const selectedModel = allowedModels.has(model) ? model : "gemini-4-hydrogen";
+    const selectedModel = normalizeGeminiModelId(model);
 
     try {
       const audioPart = {
@@ -153,7 +158,7 @@ async function startServer() {
 
       if (selectedModel === "gemini-3.5-transcribe") {
         const transcribeRes = await ai.models.generateContent({
-          model: "gemini-3.5-transcribe",
+          model: selectedModel,
           contents: { parts: [audioPart, { text: langPrompt }] },
         });
         const rawText = (transcribeRes.text ?? "").trim();
@@ -183,7 +188,7 @@ async function startServer() {
       }
 
       const response = await ai.models.generateContent({
-        model: "gemini-4-hydrogen",
+        model: selectedModel,
         contents: { parts: [audioPart, { text: prompt }] },
         config: {
           responseMimeType: "application/json",

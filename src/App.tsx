@@ -13,11 +13,18 @@ import {
 } from "./data/presets";
 import { buildSrtString } from "./utils/captions";
 import {
+  DEFAULT_GEMINI_MODEL,
+  GEMINI_MODEL_OPTIONS,
+  GeminiModelOption,
+  normalizeGeminiModelId,
+} from "./data/models";
+import {
   PremierePanelInspector,
   PremiereTargetInfo,
 } from "./components/PremierePanelInspector";
 
 const CUSTOM_PRESETS_KEY = "voxsinhala_custom_presets_v1";
+const CUSTOM_MODELS_KEY = "voxsinhala_custom_models_v1";
 
 const SOURCE_LABELS: Record<AudioSourceMode, string> = {
   selected_clips: "Selected Clips",
@@ -97,7 +104,25 @@ export default function App() {
   const [apiConnected, setApiConnected] = useState<boolean>(false);
   const [testingConnection, setTestingConnection] = useState<boolean>(false);
   const [connectionNote, setConnectionNote] = useState<string | null>(null);
-  const [selectedModel, setSelectedModel] = useState<string>("gemini-4-hydrogen");
+  const [customModels, setCustomModels] = useState<string[]>(() => {
+    try {
+      const raw = localStorage.getItem(CUSTOM_MODELS_KEY);
+      if (!raw) return [];
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed)
+        ? parsed.map((m) => normalizeGeminiModelId(String(m))).filter(Boolean)
+        : [];
+    } catch {
+      return [];
+    }
+  });
+  const [selectedModel, setSelectedModel] = useState<string>(DEFAULT_GEMINI_MODEL);
+  const availableModels: GeminiModelOption[] = [
+    ...GEMINI_MODEL_OPTIONS,
+    ...customModels
+      .filter((id) => !GEMINI_MODEL_OPTIONS.some((m) => m.id === id))
+      .map((id) => ({ id, label: `${id} (Custom)` })),
+  ];
   const [transcribing, setTranscribing] = useState<boolean>(false);
   const [progress, setProgress] = useState<number>(0);
   const [statusMessage, setStatusMessage] = useState<string>(
@@ -269,12 +294,35 @@ export default function App() {
     setStatusMessage(`Loaded local font file: ${cleanFamily}`);
   }, []);
 
+  const handleAddCustomModel = useCallback(
+    (rawModel: string) => {
+      const normalized = normalizeGeminiModelId(rawModel);
+      if (!normalized) return;
+      if (
+        !GEMINI_MODEL_OPTIONS.some((m) => m.id === normalized) &&
+        !customModels.includes(normalized)
+      ) {
+        const updated = [...customModels, normalized];
+        setCustomModels(updated);
+        localStorage.setItem(CUSTOM_MODELS_KEY, JSON.stringify(updated));
+      }
+      setSelectedModel(normalized);
+      setStatusIsError(false);
+      setStatusMessage(`Active Gemini model set to ${normalized}.`);
+    },
+    [customModels]
+  );
+
   const handleTestConnection = useCallback(async () => {
     setTestingConnection(true);
     setConnectionNote("Checking connection...");
     inspectPremiereTarget(sourceMode, false);
     try {
-      const res = await fetch("/api/test-connection", { method: "POST" });
+      const res = await fetch("/api/test-connection", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ model: selectedModel }),
+      });
       const data = await res.json();
       if (!res.ok || !data.ok) {
         setApiConnected(false);
@@ -289,7 +337,7 @@ export default function App() {
     } finally {
       setTestingConnection(false);
     }
-  }, [inspectPremiereTarget, sourceMode]);
+  }, [inspectPremiereTarget, selectedModel, sourceMode]);
 
   const handleSelectPreset = useCallback((presetId: string) => {
     const preset = CAPTION_STYLE_PRESETS.find((p) => p.id === presetId);
@@ -474,13 +522,15 @@ export default function App() {
           statusMessage={statusMessage}
           statusIsError={statusIsError}
           selectedModel={selectedModel}
+          availableModels={availableModels}
           timelineAppliedMessage={timelineAppliedMessage}
           onChangeLanguage={handleChangeLanguage}
           onChangeSourceMode={handleChangeSourceMode}
           onRefreshPremiereTarget={handleRefreshPremiereTarget}
           onScanLocalFonts={handleScanLocalFonts}
           onLoadFontFile={handleLoadFontFile}
-          onChangeModel={setSelectedModel}
+          onChangeModel={(m) => setSelectedModel(normalizeGeminiModelId(m))}
+          onAddCustomModel={handleAddCustomModel}
           onGenerateCaptions={handleGenerateCaptions}
           onCancelTranscription={handleCancelTranscription}
           onTestConnection={handleTestConnection}

@@ -87,6 +87,18 @@ begin
     Result := 'si';
 end;
 
+function NormalizeModelId(const Raw: string): string;
+var
+  S: string;
+begin
+  S := Trim(Raw);
+  if Pos('models/', Lowercase(S)) = 1 then
+    Delete(S, 1, 7);
+  if S = '' then
+    S := 'gemini-3.5-flash-lite';
+  Result := S;
+end;
+
 procedure InitializeWizard();
 var
   LblKey, LblLang, LblModel, LblFont, LblHint: TNewStaticText;
@@ -132,16 +144,18 @@ begin
   LblModel.Parent := ApiConfigPage.Surface;
   LblModel.Left := 0;
   LblModel.Top := 98;
-  LblModel.Caption := 'Default Gemini Transcription Model:';
+  LblModel.Caption := 'Default Gemini Transcription Model (select or type custom ID):';
 
   ModelCombo := TNewComboBox.Create(ApiConfigPage);
   ModelCombo.Parent := ApiConfigPage.Surface;
   ModelCombo.Left := 0;
   ModelCombo.Top := 116;
   ModelCombo.Width := ApiConfigPage.SurfaceWidth;
-  ModelCombo.Style := csDropDownList;
-  ModelCombo.Items.Add('gemini-2.5-flash');
-  ModelCombo.Items.Add('gemini-2.5-pro');
+  ModelCombo.Style := csDropDown;
+  ModelCombo.Items.Add('gemini-3.5-flash-lite');
+  ModelCombo.Items.Add('gemini-4-hydrogen');
+  ModelCombo.Items.Add('gemini-3.5-transcribe');
+  ModelCombo.Items.Add('gemini-4-neon');
   ModelCombo.ItemIndex := 0;
 
   LblFont := TNewStaticText.Create(ApiConfigPage);
@@ -185,7 +199,7 @@ begin
     ConfigFile := ConfigDir + '\config.json';
     ApiKeyVal := Trim(ApiKeyEdit.Text);
     LangCodeVal := MapLangCode(LangCombo.Text);
-    ModelVal := ModelCombo.Text;
+    ModelVal := NormalizeModelId(ModelCombo.Text);
     FontVal := FontCombo.Text;
 
     // Preserve existing config.json if upgrading and user left API key blank
@@ -197,6 +211,7 @@ begin
       '  "geminiApiKey": "' + EscapeJsonString(ApiKeyVal) + '",' + #13#10 +
       '  "defaultLanguage": "' + EscapeJsonString(LangCodeVal) + '",' + #13#10 +
       '  "model": "' + EscapeJsonString(ModelVal) + '",' + #13#10 +
+      '  "customModels": [],' + #13#10 +
       '  "defaultFont": "' + EscapeJsonString(FontVal) + '",' + #13#10 +
       '  "customPresets": []' + #13#10 +
       '}' + #13#10;

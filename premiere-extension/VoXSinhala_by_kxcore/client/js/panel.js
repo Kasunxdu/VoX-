@@ -110,6 +110,35 @@
     }
   }
 
+  function populateModelSelect() {
+    var sel = el("modelSelect");
+    if (!sel || !window.VoxGeminiService) return;
+    var cfg = window.VoxGeminiService.loadConfig();
+    var models = window.VoxGeminiService.getAllModels();
+    sel.innerHTML = "";
+    models.forEach(function (m) {
+      var opt = document.createElement("option");
+      opt.value = m.id;
+      opt.textContent = m.label || m.id;
+      sel.appendChild(opt);
+    });
+    sel.value = window.VoxGeminiService.normalizeModelId(cfg.model);
+  }
+
+  function handleAddCustomModel() {
+    var input = el("customModelInput");
+    if (!input || !window.VoxGeminiService) return;
+    var raw = (input.value || "").trim();
+    if (!raw) return;
+    var addedId = window.VoxGeminiService.addCustomModel(raw);
+    populateModelSelect();
+    if (el("modelSelect") && addedId) {
+      el("modelSelect").value = addedId;
+    }
+    input.value = "";
+    setStatus("Active Gemini model set to: " + addedId, 0, false);
+  }
+
   function updateApiBadge() {
     var cfg = window.VoxGeminiService.loadConfig();
     var badge = el("apiStatusBadge");
@@ -121,8 +150,8 @@
       badge.textContent = "Missing Key";
       badge.className = "status-badge missing";
     }
-    if (el("modelSelect") && cfg.model) {
-      el("modelSelect").value = cfg.model;
+    if (el("modelSelect")) {
+      populateModelSelect();
     }
   }
 
@@ -855,7 +884,20 @@
 
     if (el("modelSelect")) {
       el("modelSelect").addEventListener("change", function (e) {
-        window.VoxGeminiService.saveConfig({ model: e.target.value });
+        var norm = window.VoxGeminiService.normalizeModelId(e.target.value);
+        window.VoxGeminiService.saveConfig({ model: norm });
+        setStatus("Gemini model switched to: " + norm, 0, false);
+      });
+    }
+    if (el("addModelBtn")) {
+      el("addModelBtn").addEventListener("click", handleAddCustomModel);
+    }
+    if (el("customModelInput")) {
+      el("customModelInput").addEventListener("keydown", function (e) {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          handleAddCustomModel();
+        }
       });
     }
 

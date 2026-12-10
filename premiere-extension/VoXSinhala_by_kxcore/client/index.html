@@ -58,10 +58,11 @@
 
           <div class="field-inline">
             <label for="modelSelect" class="inline-label">Gemini Model</label>
-            <select id="modelSelect">
-              <option value="gemini-2.5-flash">gemini-2.5-flash (Fast Timed)</option>
-              <option value="gemini-2.5-pro">gemini-2.5-pro (High Accuracy)</option>
-            </select>
+            <select id="modelSelect"></select>
+          </div>
+          <div style="display:flex;gap:4px;">
+            <input id="customModelInput" type="text" placeholder="Add model (e.g. models/gemini-3.5-flash-lite)" />
+            <button id="addModelBtn" type="button" class="btn btn-xs">Add</button>
           </div>
 
           <div style="display:flex;gap:5px;">

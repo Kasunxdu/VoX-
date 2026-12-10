@@ -19,6 +19,7 @@ import {
   TextAlignment,
 } from "../types/caption";
 import { CAPTION_STYLE_PRESETS } from "../data/presets";
+import { GeminiModelOption } from "../data/models";
 import { TranscriptEditor } from "./TranscriptEditor";
 
 export interface PremiereTargetInfo {
@@ -47,6 +48,7 @@ interface PremierePanelInspectorProps {
   statusMessage: string;
   statusIsError: boolean;
   selectedModel: string;
+  availableModels: GeminiModelOption[];
   timelineAppliedMessage: string | null;
   onChangeLanguage: (lang: CaptionLanguage) => void;
   onChangeSourceMode: (mode: AudioSourceMode) => void;
@@ -54,6 +56,7 @@ interface PremierePanelInspectorProps {
   onScanLocalFonts: () => void;
   onLoadFontFile: (file: File) => void;
   onChangeModel: (model: string) => void;
+  onAddCustomModel: (rawModel: string) => void;
   onGenerateCaptions: () => void;
   onCancelTranscription: () => void;
   onTestConnection: () => void;
@@ -131,6 +134,7 @@ export const PremierePanelInspector: React.FC<PremierePanelInspectorProps> = ({
   statusMessage,
   statusIsError,
   selectedModel,
+  availableModels,
   timelineAppliedMessage,
   onChangeLanguage,
   onChangeSourceMode,
@@ -138,6 +142,7 @@ export const PremierePanelInspector: React.FC<PremierePanelInspectorProps> = ({
   onScanLocalFonts,
   onLoadFontFile,
   onChangeModel,
+  onAddCustomModel,
   onGenerateCaptions,
   onCancelTranscription,
   onTestConnection,
@@ -155,6 +160,7 @@ export const PremierePanelInspector: React.FC<PremierePanelInspectorProps> = ({
   onApplyToTimeline,
 }) => {
   const [customFontInput, setCustomFontInput] = useState("");
+  const [customModelDraft, setCustomModelDraft] = useState("");
   const [newPresetName, setNewPresetName] = useState("");
   const fontFileRef = useRef<HTMLInputElement>(null);
 
@@ -321,21 +327,50 @@ export const PremierePanelInspector: React.FC<PremierePanelInspectorProps> = ({
             </button>
           </div>
 
-          <div className="flex items-center justify-between gap-2">
-            <label className="text-[11px] text-white/65 shrink-0">Gemini Model</label>
-            <select
-              value={selectedModel}
-              onChange={(e) => onChangeModel(e.target.value)}
-              className="flex-1 bg-black/30 border border-white/[0.12] rounded-xl px-2.5 py-1.5 text-[11px] text-white focus:outline-none focus:border-white/30"
-              aria-label="Transcription Model"
-            >
-              <option value="gemini-4-hydrogen" className="bg-[#14161D]">
-                gemini-4-hydrogen (Fast Timed Captions)
-              </option>
-              <option value="gemini-3.5-transcribe" className="bg-[#14161D]">
-                gemini-3.5-transcribe (Speech Model)
-              </option>
-            </select>
+          <div className="flex flex-col gap-1.5">
+            <div className="flex items-center justify-between gap-2">
+              <label className="text-[11px] text-white/65 shrink-0">Gemini Model</label>
+              <select
+                value={selectedModel}
+                onChange={(e) => onChangeModel(e.target.value)}
+                className="flex-1 bg-black/30 border border-white/[0.12] rounded-xl px-2.5 py-1.5 text-[11px] text-white focus:outline-none focus:border-white/30"
+                aria-label="Transcription Model"
+              >
+                {availableModels.map((m) => (
+                  <option key={m.id} value={m.id} className="bg-[#14161D]">
+                    {m.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div className="flex items-center gap-1.5">
+              <input
+                type="text"
+                value={customModelDraft}
+                onChange={(e) => setCustomModelDraft(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && customModelDraft.trim()) {
+                    e.preventDefault();
+                    onAddCustomModel(customModelDraft);
+                    setCustomModelDraft("");
+                  }
+                }}
+                placeholder="Add model (e.g. models/gemini-3.5-flash-lite)"
+                className="flex-1 min-w-0 bg-black/30 border border-white/[0.12] rounded-xl px-2.5 py-1 text-[10.5px] text-white placeholder:text-white/35 focus:outline-none focus:border-white/30"
+                aria-label="Custom Gemini Model"
+              />
+              <button
+                type="button"
+                onClick={() => {
+                  if (!customModelDraft.trim()) return;
+                  onAddCustomModel(customModelDraft);
+                  setCustomModelDraft("");
+                }}
+                className="liquid-glass-btn px-2.5 py-1 rounded-full text-[10.5px] text-white/90 shrink-0"
+              >
+                Add
+              </button>
+            </div>
           </div>
 
           <div className="flex items-center gap-2">

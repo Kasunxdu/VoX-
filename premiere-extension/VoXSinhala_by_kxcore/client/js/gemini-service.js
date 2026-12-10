@@ -9,7 +9,45 @@
   var https = typeof require === "function" ? require("https") : null;
   var os = typeof require === "function" ? require("os") : null;
 
-  var DEFAULT_MODEL = "gemini-2.5-flash";
+  // ============================================================================
+  // CENTRAL MODEL CONFIG — Add or reorder Gemini models here in one place.
+  // Any custom model IDs added in the UI are also saved to config.json.
+  // ============================================================================
+  var DEFAULT_MODEL = "gemini-3.5-flash-lite";
+
+  var AVAILABLE_MODELS = [
+    { id: "gemini-3.5-flash-lite", label: "gemini-3.5-flash-lite (Fast Recommended)" },
+    { id: "gemini-4-hydrogen", label: "gemini-4-hydrogen (Gemini 4 Flash)" },
+    { id: "gemini-3.5-transcribe", label: "gemini-3.5-transcribe (Speech Model)" },
+    { id: "gemini-4-neon", label: "gemini-4-neon (Pro Accuracy)" }
+  ];
+
+  var DEPRECATED_MODEL_FALLBACKS = {
+    "gemini-2.5-flash": "gemini-3.5-flash-lite",
+    "gemini-2.5-pro": "gemini-4-neon",
+    "gemini-2.0-flash": "gemini-3.5-flash-lite",
+    "gemini-2.0-pro": "gemini-4-neon",
+    "gemini-2.0-flash-thinking": "gemini-3.5-flash-lite",
+    "gemini-1.5-flash": "gemini-3.5-flash-lite",
+    "gemini-1.5-pro": "gemini-4-neon",
+    "gemini-pro": "gemini-3.5-flash-lite"
+  };
+
+  /**
+   * Normalizes model IDs so inputs like "models/gemini-3.5-flash-lite",
+   * "gemini-3.5-flash-lite:generateContent", or legacy IDs work cleanly.
+   */
+  function normalizeModelId(rawModel) {
+    if (!rawModel || typeof rawModel !== "string") return DEFAULT_MODEL;
+    var cleaned = rawModel.trim().replace(/^models\//i, "");
+    cleaned = cleaned.split(/[?:]/)[0].trim();
+    if (!cleaned) return DEFAULT_MODEL;
+    var lower = cleaned.toLowerCase();
+    if (DEPRECATED_MODEL_FALLBACKS[lower]) {
+      return DEPRECATED_MODEL_FALLBACKS[lower];
+    }
+    return cleaned;
+  }
 
   function getConfigDir() {
     if (!os || !path) return "";
@@ -26,6 +64,7 @@
     var fallback = {
       geminiApiKey: "",
       model: DEFAULT_MODEL,
+      customModels: [],
       defaultFont: "Nirmala UI",
       defaultLanguage: "si",
       customPresets: []
@@ -36,7 +75,12 @@
       if (fs.existsSync(cfgPath)) {
         var raw = fs.readFileSync(cfgPath, "utf8");
         var parsed = JSON.parse(raw);
-        return Object.assign(fallback, parsed);
+        var merged = Object.assign(fallback, parsed);
+        merged.model = normalizeModelId(merged.model);
+        merged.customModels = Array.isArray(merged.customModels)
+          ? merged.customModels.map(normalizeModelId).filter(Boolean)
+          : [];
+        return merged;
       }
     } catch (err) {
       // Ignore corrupt config and return safe defaults
@@ -52,8 +96,56 @@
     }
     var current = loadConfig();
     var merged = Object.assign(current, nextConfig);
+    if (typeof merged.model === "string") {
+      merged.model = normalizeModelId(merged.model);
+    }
+    if (Array.isArray(merged.customModels)) {
+      merged.customModels = merged.customModels.map(normalizeModelId).filter(Boolean);
+    }
     fs.writeFileSync(getConfigPath(), JSON.stringify(merged, null, 2), "utf8");
     return true;
+  }
+
+  function getAllModels() {
+    var cfg = loadConfig();
+    var seen = {};
+    var list = [];
+
+    AVAILABLE_MODELS.forEach(function (m) {
+      var id = normalizeModelId(m.id);
+      if (!seen[id]) {
+        seen[id] = true;
+        list.push({ id: id, label: m.label || id, custom: false });
+      }
+    });
+
+    (cfg.customModels || []).forEach(function (rawId) {
+      var id = normalizeModelId(rawId);
+      if (id && !seen[id]) {
+        seen[id] = true;
+        list.push({ id: id, label: id + " (Custom)", custom: true });
+      }
+    });
+
+    if (cfg.model && !seen[cfg.model]) {
+      seen[cfg.model] = true;
+      list.push({ id: cfg.model, label: cfg.model + " (Custom)", custom: true });
+    }
+
+    return list;
+  }
+
+  function addCustomModel(rawModel) {
+    var id = normalizeModelId(rawModel);
+    if (!id) return null;
+    var cfg = loadConfig();
+    var customList = Array.isArray(cfg.customModels) ? cfg.customModels.slice() : [];
+    var isBuiltIn = AVAILABLE_MODELS.some(function (m) { return m.id === id; });
+    if (!isBuiltIn && customList.indexOf(id) === -1) {
+      customList.push(id);
+    }
+    saveConfig({ customModels: customList, model: id });
+    return id;
   }
 
   /**
@@ -143,7 +235,7 @@
     if (!apiKey || !apiKey.trim()) {
       throw new Error("Missing Gemini API key.");
     }
-    var targetModel = model || DEFAULT_MODEL;
+    var targetModel = normalizeModelId(model);
     var endpoint = "https://generativelanguage.googleapis.com/v1beta/models/" +
       encodeURIComponent(targetModel) + ":generateContent?key=" + encodeURIComponent(apiKey.trim());
 
@@ -159,14 +251,43 @@
     return { ok: true, model: targetModel, reply: (text || "OK").trim() };
   }
 
+  function splitPlainTextToSegments(rawText, wordsPerGroup, language, cleanFillers) {
+    var cleaned = cleanFillers ? cleanFillerWords(rawText, language) : (rawText || "").trim();
+    var tokens = cleaned.split(/\s+/).filter(Boolean);
+    var groupSize = Math.max(2, Math.min(6, Number(wordsPerGroup) || 3));
+    var defaultSpeaker = language === "en" ? "Speaker 1" : language === "ta" ? "பேச்சாளர் 1" : "කථික 1";
+    var segments = [];
+    for (var i = 0; i < tokens.length; i += groupSize) {
+      var slice = tokens.slice(i, i + groupSize);
+      var idx = Math.floor(i / groupSize);
+      var start = Number((idx * 2.2).toFixed(2));
+      var end = Number((start + Math.max(1.2, slice.length * 0.55)).toFixed(2));
+      segments.push({
+        id: "seg-" + (idx + 1),
+        start: start,
+        end: end,
+        speaker: defaultSpeaker,
+        text: slice.join(" "),
+        words: slice.map(function (w, wi) {
+          return {
+            word: w,
+            start: Number((start + wi * 0.45).toFixed(2)),
+            end: Number((start + (wi + 1) * 0.45).toFixed(2))
+          };
+        })
+      });
+    }
+    return segments;
+  }
+
   /**
-   * Transcribes a lightweight mono audio file into structured Sinhala Unicode caption segments.
+   * Transcribes a lightweight mono audio file into structured Unicode caption segments.
    */
   async function transcribeAudioFile(options) {
     var audioFilePath = options.audioFilePath;
     var mimeType = options.mimeType || "audio/mp3";
     var apiKey = options.apiKey;
-    var model = options.model || DEFAULT_MODEL;
+    var model = normalizeModelId(options.model);
     var language = options.language || "si";
     var wordsPerGroup = options.wordsPerGroup || 4;
     var cleanFillers = Boolean(options.cleanFillers);
@@ -189,14 +310,18 @@
       ? "Transcribe the spoken Tamil audio accurately into clean Tamil Unicode script (தமிழ் யூனிகோட்) with natural punctuation."
       : "Transcribe the spoken Sinhala audio accurately into clean Sinhala Unicode script (සිංහල යුනිකෝඩ්) with natural punctuation.";
 
-    var prompt = [
-      "You are an expert multilingual broadcast captioner and speech-to-text engine.",
-      langInstruction,
-      "Break the transcript into natural video subtitle segments of roughly " + wordsPerGroup + " words per segment.",
-      "Include accurate start and end timestamps in seconds (e.g., 0.45, 2.80), natural punctuation,",
-      "and word-level timings inside each segment's `words` array so Karaoke/Pop/Box animations sync smoothly.",
-      "Return ONLY valid JSON matching the requested schema."
-    ].join(" ");
+    var isSpeechOnlyModel = model === "gemini-3.5-transcribe";
+
+    var prompt = isSpeechOnlyModel
+      ? langInstruction
+      : [
+          "You are an expert multilingual broadcast captioner and speech-to-text engine.",
+          langInstruction,
+          "Break the transcript into natural video subtitle segments of roughly " + wordsPerGroup + " words per segment.",
+          "Include accurate start and end timestamps in seconds (e.g., 0.45, 2.80), natural punctuation,",
+          "and word-level timings inside each segment's `words` array so Karaoke/Pop/Box animations sync smoothly.",
+          "Return ONLY valid JSON matching the requested schema."
+        ].join(" ");
 
     var body = {
       contents: [
@@ -211,8 +336,11 @@
             { text: prompt }
           ]
         }
-      ],
-      generationConfig: {
+      ]
+    };
+
+    if (!isSpeechOnlyModel) {
+      body.generationConfig = {
         responseMimeType: "application/json",
         responseSchema: {
           type: "OBJECT",
@@ -245,8 +373,8 @@
           },
           required: ["segments"]
         }
-      }
-    };
+      };
+    }
 
     var json = await httpsPostJson(endpoint, body, signal);
     var textOut = json && json.candidates && json.candidates[0] &&
@@ -257,7 +385,18 @@
       throw new Error("Gemini returned an empty transcription payload.");
     }
 
-    var parsed = JSON.parse(textOut);
+    if (isSpeechOnlyModel) {
+      return splitPlainTextToSegments(textOut, wordsPerGroup, language, cleanFillers);
+    }
+
+    var parsed;
+    try {
+      var trimmed = textOut.replace(/^```json\s*/i, "").replace(/\s*```$/i, "").trim();
+      parsed = JSON.parse(trimmed);
+    } catch (jsonErr) {
+      return splitPlainTextToSegments(textOut, wordsPerGroup, language, cleanFillers);
+    }
+
     var segments = Array.isArray(parsed.segments) ? parsed.segments : [];
 
     return segments.map(function (seg, idx) {
@@ -275,6 +414,10 @@
 
   window.VoxGeminiService = {
     DEFAULT_MODEL: DEFAULT_MODEL,
+    AVAILABLE_MODELS: AVAILABLE_MODELS,
+    normalizeModelId: normalizeModelId,
+    getAllModels: getAllModels,
+    addCustomModel: addCustomModel,
     getConfigPath: getConfigPath,
     loadConfig: loadConfig,
     saveConfig: saveConfig,
