@@ -13,10 +13,36 @@ CSInterface.prototype.evalScript = function (script, callback) {
 };
 
 CSInterface.prototype.getSystemPath = function (pathType) {
-  if (window.__adobe_cep__) {
-    return window.__adobe_cep__.getSystemPath(pathType);
+  if (!window.__adobe_cep__) {
+    return "";
   }
-  return "";
+  var sysPath = window.__adobe_cep__.getSystemPath(pathType) || "";
+  if (!sysPath) {
+    return "";
+  }
+  try {
+    sysPath = decodeURIComponent(sysPath);
+  } catch (e) {
+    try {
+      sysPath = decodeURI(sysPath);
+    } catch (e2) {}
+  }
+
+  var isWindows =
+    (typeof process !== "undefined" && process.platform === "win32") ||
+    (typeof navigator !== "undefined" && /Win/i.test(navigator.platform || navigator.userAgent || ""));
+
+  if (isWindows) {
+    // CEP on Windows commonly returns file:///C:/Program%20Files%20(x86)/...
+    sysPath = sysPath
+      .replace(/^file:\/\/\/([a-zA-Z]:)/, "$1")
+      .replace(/^file:\/\/localhost\/([a-zA-Z]:)/i, "$1")
+      .replace(/^file:\/\//i, "\\\\")
+      .replace(/\//g, "\\");
+  } else {
+    sysPath = sysPath.replace(/^file:\/\//i, "");
+  }
+  return sysPath;
 };
 
 CSInterface.prototype.addEventListener = function (type, listener, obj) {

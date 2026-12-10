@@ -1,5 +1,5 @@
 @echo off
-setlocal enabledelayedexpansion
+setlocal EnableExtensions EnableDelayedExpansion
 
 echo ============================================================================
 echo   VoXSinhala by kxcore - Universal Windows Setup Builder
@@ -11,35 +11,42 @@ set "EXT_ROOT=%SCRIPT_DIR%.."
 set "BIN_DIR=%EXT_ROOT%\bin"
 set "FFMPEG_EXE=%BIN_DIR%\ffmpeg.exe"
 
-:: 1. Ensure ffmpeg.exe is bundled inside ..\bin so Setup.exe works on ANY PC
-if not exist "%FFMPEG_EXE%" (
+REM 1. Ensure ffmpeg.exe is bundled inside ..\bin so Setup.exe works on ANY PC
+if not exist "!FFMPEG_EXE!" (
   echo [1/3] ffmpeg.exe not found in bin\. Downloading static Windows build...
-  if not exist "%BIN_DIR%" mkdir "%BIN_DIR%"
+  if not exist "!BIN_DIR!" mkdir "!BIN_DIR!"
+  set "VOX_FFMPEG_DEST=!FFMPEG_EXE!"
   powershell -NoProfile -ExecutionPolicy Bypass -Command ^
     "$ProgressPreference='SilentlyContinue'; " ^
     "$zip = Join-Path $env:TEMP 'ffmpeg_essentials.zip'; " ^
     "$ext = Join-Path $env:TEMP 'ffmpeg_essentials_extract'; " ^
     "Invoke-WebRequest -Uri 'https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip' -OutFile $zip; " ^
-    "if (Test-Path $ext) { Remove-Item $ext -Recurse -Force }; " ^
+    "if (Test-Path -LiteralPath $ext) { Remove-Item -LiteralPath $ext -Recurse -Force }; " ^
     "Expand-Archive -Path $zip -DestinationPath $ext -Force; " ^
     "$found = Get-ChildItem -Path $ext -Filter 'ffmpeg.exe' -Recurse | Select-Object -First 1; " ^
-    "if ($found) { Copy-Item $found.FullName '%FFMPEG_EXE%' -Force }; " ^
-    "Remove-Item $zip -Force -ErrorAction SilentlyContinue; " ^
-    "Remove-Item $ext -Recurse -Force -ErrorAction SilentlyContinue;"
+    "if ($found -and $env:VOX_FFMPEG_DEST) { Copy-Item -LiteralPath $found.FullName -Destination $env:VOX_FFMPEG_DEST -Force }; " ^
+    "Remove-Item -LiteralPath $zip -Force -ErrorAction SilentlyContinue; " ^
+    "Remove-Item -LiteralPath $ext -Recurse -Force -ErrorAction SilentlyContinue;"
 )
 
-if exist "%FFMPEG_EXE%" (
-  echo [OK] Bundled ffmpeg.exe ready: %FFMPEG_EXE%
+if exist "!FFMPEG_EXE!" (
+  echo [OK] Bundled ffmpeg.exe ready: !FFMPEG_EXE!
 ) else (
   echo [WARN] Could not auto-download ffmpeg.exe. Setup will still build, and PCs with ffmpeg in PATH will work.
 )
 
-:: 2. Locate Inno Setup 6 Compiler (ISCC.exe)
+REM 2. Locate Inno Setup 6 Compiler (ISCC.exe)
 set "ISCC_EXE="
-if exist "%ProgramFiles(x86)%\Inno Setup 6\ISCC.exe" set "ISCC_EXE=%ProgramFiles(x86)%\Inno Setup 6\ISCC.exe"
-if not defined ISCC_EXE if exist "%ProgramFiles%\Inno Setup 6\ISCC.exe" set "ISCC_EXE=%ProgramFiles%\Inno Setup 6\ISCC.exe"
+if defined ProgramFiles(x86) (
+  if exist "%ProgramFiles(x86)%\Inno Setup 6\ISCC.exe" set "ISCC_EXE=%ProgramFiles(x86)%\Inno Setup 6\ISCC.exe"
+)
+if not defined ISCC_EXE if defined ProgramFiles (
+  if exist "%ProgramFiles%\Inno Setup 6\ISCC.exe" set "ISCC_EXE=%ProgramFiles%\Inno Setup 6\ISCC.exe"
+)
 if not defined ISCC_EXE (
-  for /f "delims=" %%i in ('where ISCC.exe 2^>nul') do set "ISCC_EXE=%%i"
+  for /f "delims=" %%i in ('where ISCC.exe 2^>nul') do (
+    if not defined ISCC_EXE set "ISCC_EXE=%%i"
+  )
 )
 
 if not defined ISCC_EXE (
@@ -51,9 +58,9 @@ if not defined ISCC_EXE (
   exit /b 1
 )
 
-:: 3. Compile Setup .exe
+REM 3. Compile Setup .exe
 echo [2/3] Compiling VoXSinhala_Setup.iss with Inno Setup...
-"%ISCC_EXE%" "%SCRIPT_DIR%VoXSinhala_Setup.iss"
+"!ISCC_EXE!" "!SCRIPT_DIR!VoXSinhala_Setup.iss"
 if errorlevel 1 (
   echo [ERROR] Inno Setup compilation failed.
   pause
@@ -62,6 +69,6 @@ if errorlevel 1 (
 
 echo.
 echo [3/3] SUCCESS! Installer created at:
-echo       %SCRIPT_DIR%output\VoXSinhala_by_kxcore_Setup.exe
+echo       !SCRIPT_DIR!output\VoXSinhala_by_kxcore_Setup.exe
 echo.
 pause
