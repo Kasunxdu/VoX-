@@ -1,0 +1,308 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>VoXසිංහල by kxcore</title>
+  <link rel="stylesheet" href="./css/panel.css" />
+</head>
+<body>
+  <div class="panel-shell">
+    <!-- Premiere Pro Plugin Panel Header -->
+    <header class="pr-tab-bar">
+      <div class="pr-logo-wrap">
+        <img src="./assets/Vox_Logo_8958bd17.png" alt="VoXසිංහල by kxcore" class="pr-logo-img" />
+      </div>
+      <div class="header-actions">
+        <span id="apiStatusBadge" class="status-badge missing">Missing Key</span>
+        <button id="changeKeyBtn" type="button" class="btn">Change Key</button>
+        <button id="testConnectionBtn" type="button" class="btn">Test</button>
+      </div>
+    </header>
+
+    <div class="panel-scroll">
+      <!-- Audio Source & Transcription -->
+      <details class="pr-section" open>
+        <summary>
+          <span>Audio Source &amp; Transcription</span>
+          <span class="summary-hint">16kHz Mono</span>
+        </summary>
+        <div class="pr-section-body">
+          <!-- Caption Language Selector -->
+          <div class="field-inline">
+            <span class="inline-label">Language</span>
+            <div class="segmented" style="flex:1;">
+              <button id="langSinhalaBtn" type="button" class="active">සිංහල</button>
+              <button id="langEnglishBtn" type="button">English</button>
+              <button id="langTamilBtn" type="button">தமிழ்</button>
+            </div>
+          </div>
+
+          <div class="segmented">
+            <button id="sourceSelectedBtn" type="button" class="active">Selected Clips</button>
+            <button id="sourceSequenceBtn" type="button">Selected Sequence</button>
+            <button id="sourceInOutBtn" type="button">In-Out Range</button>
+          </div>
+
+          <!-- Live Premiere Pro Target & Connection Readout -->
+          <div id="premiereTargetBar" class="premiere-target-bar">
+            <div class="target-info">
+              <div class="target-top">
+                <span id="premiereHostDot" class="host-dot offline"></span>
+                <span id="premiereHostLabel" class="host-label">Checking Premiere Pro...</span>
+              </div>
+              <div id="premiereTargetText" class="target-detail">Reading active timeline selection...</div>
+            </div>
+            <button id="refreshPremiereBtn" type="button" class="btn btn-xs" title="Re-check Premiere Pro selection / In-Out range">Refresh</button>
+          </div>
+
+          <div class="field-inline">
+            <label for="modelSelect" class="inline-label">Gemini Model</label>
+            <select id="modelSelect">
+              <option value="gemini-2.5-flash">gemini-2.5-flash (Fast Timed)</option>
+              <option value="gemini-2.5-pro">gemini-2.5-pro (High Accuracy)</option>
+            </select>
+          </div>
+
+          <div style="display:flex;gap:5px;">
+            <button id="generateBtn" type="button" class="btn btn-primary" style="flex:1;">Generate Sinhala Captions</button>
+            <button id="cancelBtn" type="button" class="btn" disabled>Cancel</button>
+          </div>
+          <div class="progress-track"><div id="progressFill" class="progress-fill"></div></div>
+          <div id="statusText" class="status-text">Ready — audio-only extraction enabled.</div>
+        </div>
+      </details>
+
+      <!-- 10 Visual Style Presets -->
+      <details class="pr-section" open>
+        <summary><span>Caption Style Presets (10)</span></summary>
+        <div class="pr-section-body">
+          <div id="presetGrid" class="preset-grid"></div>
+        </div>
+      </details>
+
+      <!-- Typography & Colors -->
+      <details class="pr-section" open>
+        <summary>
+          <span>Font, Typography &amp; Colors</span>
+          <span id="fontScanHint" class="summary-hint">PC Fonts</span>
+        </summary>
+        <div class="pr-section-body">
+          <div class="control-grid">
+            <div class="field">
+              <div class="field-row">
+                <span>Installed PC Font</span>
+                <button id="scanFontsBtn" type="button" class="btn btn-xs" style="padding:1px 7px;font-size:9.5px;">Scan PC</button>
+              </div>
+              <select id="fontSelect">
+                <option value="Nirmala UI">Nirmala UI</option>
+                <option value="Noto Sans Sinhala">Noto Sans Sinhala</option>
+                <option value="Iskoola Pota">Iskoola Pota</option>
+                <option value="Noto Sans Tamil">Noto Sans Tamil</option>
+                <option value="Latha">Latha</option>
+                <option value="Segoe UI">Segoe UI</option>
+                <option value="Abhaya Libre">Abhaya Libre</option>
+                <option value="Gemunu Libre">Gemunu Libre</option>
+                <option value="FM Abhaya">FM Abhaya</option>
+              </select>
+            </div>
+            <div class="field">
+              <div class="field-row">
+                <span>Custom / .TTF Font</span>
+                <button id="browseFontFileBtn" type="button" class="btn btn-xs" style="padding:1px 7px;font-size:9.5px;">Load .TTF/.OTF</button>
+              </div>
+              <div style="display:flex;gap:4px;">
+                <input id="customFontInput" type="text" placeholder="e.g. FM Bindumathi" />
+                <button id="applyCustomFontBtn" type="button" class="btn btn-xs">Use</button>
+              </div>
+              <input id="fontFileInput" type="file" accept=".ttf,.otf,.ttc,.woff,.woff2" style="display:none;" />
+            </div>
+            <div class="field">
+              <div class="field-row"><span>Font Size</span><span id="fontSizeVal" class="val-readout">44px</span></div>
+              <input id="fontSizeRange" type="range" min="20" max="96" value="44" />
+            </div>
+            <div class="field">
+              <div class="field-row"><span>Words / Group</span><span id="wordsPerGroupVal" class="val-readout">3</span></div>
+              <input id="wordsPerGroupRange" type="range" min="2" max="6" value="3" />
+            </div>
+            <div class="field">
+              <div class="field-row"><span>Text Color</span></div>
+              <input id="textColorPicker" type="color" value="#FFFFFF" />
+            </div>
+            <div class="field">
+              <div class="field-row"><span>Highlight / Glow</span></div>
+              <input id="highlightColorPicker" type="color" value="#FACC15" />
+            </div>
+            <div class="field">
+              <div class="field-row"><span>Base Tint</span></div>
+              <input id="baseTintPicker" type="color" value="#000000" />
+            </div>
+            <div class="field">
+              <div class="field-row"><span>Stroke Color</span></div>
+              <input id="strokeColorPicker" type="color" value="#09090B" />
+            </div>
+            <div class="field">
+              <div class="field-row"><span>Base Tint Opacity</span><span id="baseTintOpacityVal" class="val-readout">0%</span></div>
+              <input id="baseTintOpacityRange" type="range" min="0" max="100" value="0" />
+            </div>
+            <div class="field">
+              <div class="field-row"><span>Stroke Thickness</span><span id="strokeWidthVal" class="val-readout">3px</span></div>
+              <input id="strokeWidthRange" type="range" min="0" max="10" value="3" />
+            </div>
+          </div>
+        </div>
+      </details>
+
+      <!-- Drop Shadow & Advanced Glow -->
+      <details class="pr-section">
+        <summary><span>Drop Shadow &amp; Advanced Glow</span></summary>
+        <div class="pr-section-body">
+          <div class="field-row">
+            <span>Enable Drop Shadow</span>
+            <input id="dropShadowToggle" type="checkbox" checked />
+          </div>
+          <div class="control-grid">
+            <div class="field">
+              <div class="field-row"><span>Glow Intensity</span><span id="glowIntensityVal" class="val-readout">78%</span></div>
+              <input id="glowIntensityRange" type="range" min="0" max="100" value="78" />
+            </div>
+            <div class="field">
+              <div class="field-row"><span>Glow Radius</span><span id="glowRadiusVal" class="val-readout">16px</span></div>
+              <input id="glowRadiusRange" type="range" min="0" max="40" value="16" />
+            </div>
+            <div class="field">
+              <div class="field-row"><span>Glow Flow / Spread</span><span id="glowSpreadVal" class="val-readout">45%</span></div>
+              <input id="glowSpreadRange" type="range" min="0" max="100" value="45" />
+            </div>
+            <div class="field shadow-ctrl">
+              <div class="field-row"><span>Shadow Color</span></div>
+              <input id="shadowColorPicker" type="color" value="#000000" />
+            </div>
+            <div class="field shadow-ctrl">
+              <div class="field-row"><span>Angle</span><span id="shadowAngleVal" class="val-readout">135°</span></div>
+              <input id="shadowAngleRange" type="range" min="0" max="360" value="135" />
+            </div>
+            <div class="field shadow-ctrl">
+              <div class="field-row"><span>Distance</span><span id="shadowDistanceVal" class="val-readout">6px</span></div>
+              <input id="shadowDistanceRange" type="range" min="0" max="30" value="6" />
+            </div>
+            <div class="field shadow-ctrl">
+              <div class="field-row"><span>Blur / Softness</span><span id="shadowBlurVal" class="val-readout">10px</span></div>
+              <input id="shadowBlurRange" type="range" min="0" max="40" value="10" />
+            </div>
+            <div class="field shadow-ctrl">
+              <div class="field-row"><span>Shadow Opacity</span><span id="shadowOpacityVal" class="val-readout">80%</span></div>
+              <input id="shadowOpacityRange" type="range" min="0" max="100" value="80" />
+            </div>
+          </div>
+        </div>
+      </details>
+
+      <!-- Animation & Position -->
+      <details class="pr-section">
+        <summary><span>Animation, Timing &amp; Position</span></summary>
+        <div class="pr-section-body">
+          <div class="control-grid">
+            <div class="field">
+              <div class="field-row"><span>Animation Style</span></div>
+              <select id="animationStyleSelect">
+                <option value="glow-highlight">Glow Highlight</option>
+                <option value="pop">Pop</option>
+                <option value="slide">Slide</option>
+                <option value="fade">Fade</option>
+                <option value="none">None</option>
+              </select>
+            </div>
+            <div class="field">
+              <div class="field-row"><span>Speed</span><span id="animationSpeedVal" class="val-readout">1.00x</span></div>
+              <input id="animationSpeedRange" type="range" min="0.5" max="2" step="0.05" value="1" />
+            </div>
+            <div class="field">
+              <div class="field-row"><span>Timing Offset</span><span id="timingOffsetVal" class="val-readout">+0.00s</span></div>
+              <input id="timingOffsetRange" type="range" min="-2" max="2" step="0.05" value="0" />
+            </div>
+            <div class="field">
+              <div class="field-row"><span>Position</span></div>
+              <select id="positionSelect">
+                <option value="bottom">Bottom Safe Area</option>
+                <option value="center">Center</option>
+                <option value="top">Top</option>
+              </select>
+            </div>
+            <div class="field">
+              <div class="field-row"><span>Alignment</span></div>
+              <select id="alignmentSelect">
+                <option value="center">Center</option>
+                <option value="left">Left</option>
+                <option value="right">Right</option>
+              </select>
+            </div>
+            <div class="field">
+              <div class="field-row"><span>Max Lines</span></div>
+              <select id="maxLinesSelect">
+                <option value="1">1 Line</option>
+                <option value="2" selected>2 Lines</option>
+              </select>
+            </div>
+          </div>
+        </div>
+      </details>
+
+      <!-- Custom Saved Presets -->
+      <details class="pr-section">
+        <summary><span>Custom Presets</span></summary>
+        <div class="pr-section-body">
+          <div style="display:flex;gap:5px;">
+            <input id="newPresetNameInput" type="text" placeholder="Preset name (e.g. Vlog Gold)" />
+            <button id="saveCustomPresetBtn" type="button" class="btn btn-xs">Save</button>
+          </div>
+          <div id="customPresetsList" class="custom-presets-list"></div>
+        </div>
+      </details>
+
+      <!-- Live Editable Transcripts & Apply -->
+      <details class="pr-section" open>
+        <summary>
+          <span>Captions &amp; Apply to Timeline</span>
+          <span id="captionCountHint" class="summary-hint">2 lines</span>
+        </summary>
+        <div class="pr-section-body">
+          <div class="transcript-header-row">
+            <label class="checkbox-label">
+              <input id="fillerCleanupToggle" type="checkbox" checked />
+              <span id="fillerCleanupLabel">Filler Word Clean-up (ආ..., ම්...)</span>
+            </label>
+            <button id="addLineBtn" type="button" class="btn btn-xs">+ Add Line</button>
+          </div>
+          <div id="transcriptList" class="transcript-list"></div>
+          <div style="display:flex;flex-wrap:wrap;gap:5px;">
+            <button id="exportSrtBtn" type="button" class="btn">Export .SRT</button>
+            <button id="exportJsonBtn" type="button" class="btn">Export .JSON</button>
+            <button id="applyTimelineBtn" type="button" class="btn btn-primary" style="flex:1;">Apply to Timeline</button>
+          </div>
+        </div>
+      </details>
+    </div>
+  </div>
+
+  <!-- API Key Modal -->
+  <div id="apiKeyModal" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <div style="font-size:12px;font-weight:600;color:#fff;">Configure Gemini API Key</div>
+      <p style="margin:0;color:var(--lg-text-muted);font-size:10.5px;">Saved locally to %APPDATA%\VoXSinhala_by_kxcore\config.json</p>
+      <input id="apiKeyInput" type="password" placeholder="AIza..." />
+      <div style="display:flex;justify-content:flex-end;gap:6px;">
+        <button id="closeKeyModalBtn" type="button" class="btn">Cancel</button>
+        <button id="saveKeyBtn" type="button" class="btn btn-primary">Save Key</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="./js/CSInterface.js"></script>
+  <script src="./js/presets.js"></script>
+  <script src="./js/font-scanner.js"></script>
+  <script src="./js/gemini-service.js"></script>
+  <script src="./js/audio-extractor.js"></script>
+  <script src="./js/panel.js"></script>
+</body>
+</html>

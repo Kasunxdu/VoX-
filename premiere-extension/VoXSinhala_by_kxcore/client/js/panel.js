@@ -1,0 +1,993 @@
+/**
+ * VoXසිංහල by kxcore — Main CEP Panel Controller
+ * Wires Premiere Pro ExtendScript context (Selected Clips, Selected Sequence, In-Out Range),
+ * Sinhala / English / Tamil Gemini transcription, Windows PC local font scanning & .ttf/.otf loading,
+ * 10 visual presets, custom presets, typography/glow/drop-shadow/animation, SRT/JSON export, and timeline insertion.
+ */
+(function () {
+  var fs = typeof require === "function" ? require("fs") : null;
+  var path = typeof require === "function" ? require("path") : null;
+  var os = typeof require === "function" ? require("os") : null;
+
+  var csInterface = new CSInterface();
+  var activeAbortController = null;
+
+  var LANG_META = {
+    si: {
+      label: "Sinhala",
+      generateBtn: "Generate Sinhala Captions",
+      fillerLabel: "Filler Word Clean-up (ආ..., ම්...)",
+      defaultLine: "නව සිංහල කැප්ෂන් පෙළක්",
+      defaultSpeaker: "කථික 1"
+    },
+    en: {
+      label: "English",
+      generateBtn: "Generate English Captions",
+      fillerLabel: "Filler Word Clean-up (um, uh...)",
+      defaultLine: "New English caption line",
+      defaultSpeaker: "Speaker 1"
+    },
+    ta: {
+      label: "Tamil",
+      generateBtn: "Generate Tamil Captions",
+      fillerLabel: "Filler Word Clean-up (ஆ..., ம்...)",
+      defaultLine: "புதிய தமிழ் வசன வரி",
+      defaultSpeaker: "பேச்சாளர் 1"
+    }
+  };
+
+  var state = {
+    language: "si",
+    sourceMode: "selected_clips",
+    selectedPresetId: "karaoke-glow",
+    settings: Object.assign({}, window.VOX_STYLE_PRESETS[0].settings, {
+      timingOffset: 0
+    }),
+    cleanFillers: true,
+    customPresets: [],
+    lastPremiereCtx: null,
+    localFontMap: {},
+    segments: [
+      {
+        id: "seg-1",
+        start: 0.4,
+        end: 2.8,
+        speaker: "කථික 1",
+        text: "සුභ උදෑසනක් යාළුවනේ, අද අපි VoXසිංහල ගැන කතා කරමු."
+      },
+      {
+        id: "seg-2",
+        start: 2.95,
+        end: 5.6,
+        speaker: "කථික 1",
+        text: "වීඩියෝ සංස්කරණය කරන විට ඉතාම වේගයෙන් කැප්ෂන් හදාගන්න පුළුවන්."
+      }
+    ]
+  };
+
+  function el(id) {
+    return document.getElementById(id);
+  }
+
+  function formatShortTime(seconds) {
+    var safe = Math.max(0, Number(seconds) || 0);
+    var m = Math.floor(safe / 60);
+    var s = (safe % 60).toFixed(1).padStart(4, "0");
+    return String(m).padStart(2, "0") + ":" + s;
+  }
+
+  function formatSrtTime(seconds) {
+    var msTotal = Math.max(0, Math.round(seconds * 1000));
+    var h = Math.floor(msTotal / 3600000);
+    var m = Math.floor((msTotal % 3600000) / 60000);
+    var s = Math.floor((msTotal % 60000) / 1000);
+    var ms = msTotal % 1000;
+    return String(h).padStart(2, "0") + ":" + String(m).padStart(2, "0") + ":" +
+      String(s).padStart(2, "0") + "," + String(ms).padStart(3, "0");
+  }
+
+  function buildSrtContent() {
+    var offset = Number(state.settings.timingOffset) || 0;
+    return state.segments.map(function (seg, idx) {
+      var start = Math.max(0, seg.start + offset);
+      var end = Math.max(start + 0.25, seg.end + offset);
+      var text = state.cleanFillers
+        ? window.VoxGeminiService.cleanFillerWords(seg.text, state.language)
+        : seg.text.trim();
+      return (idx + 1) + "\n" + formatSrtTime(start) + " --> " + formatSrtTime(end) + "\n" + text + "\n";
+    }).join("\n");
+  }
+
+  function setStatus(message, progressPercent, isError) {
+    var statusEl = el("statusText");
+    var barEl = el("progressFill");
+    if (statusEl) {
+      statusEl.textContent = message;
+      statusEl.className = "status-text " + (isError ? "status-error" : "");
+    }
+    if (barEl && typeof progressPercent === "number") {
+      barEl.style.width = Math.max(0, Math.min(100, progressPercent)) + "%";
+    }
+  }
+
+  function updateApiBadge() {
+    var cfg = window.VoxGeminiService.loadConfig();
+    var badge = el("apiStatusBadge");
+    if (!badge) return;
+    if (cfg.geminiApiKey && cfg.geminiApiKey.trim().length > 10) {
+      badge.textContent = "Key Ready";
+      badge.className = "status-badge connected";
+    } else {
+      badge.textContent = "Missing Key";
+      badge.className = "status-badge missing";
+    }
+    if (el("modelSelect") && cfg.model) {
+      el("modelSelect").value = cfg.model;
+    }
+  }
+
+  function populateLocalPcFonts(forceRefresh) {
+    if (!window.VoxFontScanner) return;
+    var scan = window.VoxFontScanner.scanFontDirs(forceRefresh);
+    var sel = el("fontSelect");
+    var hint = el("fontScanHint");
+    if (!sel) return;
+
+    var currentVal = state.settings.fontFamily || "Nirmala UI";
+    sel.innerHTML = "";
+    state.localFontMap = {};
+
+    (scan.entries || []).forEach(function (entry) {
+      state.localFontMap[entry.family] = entry.filePath;
+    });
+
+    (scan.families || []).forEach(function (family) {
+      var opt = document.createElement("option");
+      opt.value = family;
+      opt.textContent = state.localFontMap[family] ? (family + " (PC)") : family;
+      sel.appendChild(opt);
+    });
+
+    ensureFontOptionExists(currentVal);
+    sel.value = currentVal;
+
+    if (state.localFontMap[currentVal]) {
+      window.VoxFontScanner.ensureLocalFontCss(currentVal, state.localFontMap[currentVal]);
+    }
+
+    if (hint) {
+      hint.textContent = scan.scanned ? (scan.count + " PC fonts") : "Standard fonts";
+    }
+    if (forceRefresh) {
+      setStatus(scan.scanned ? ("Scanned " + scan.count + " local fonts from Windows Fonts folders.") : "Loaded universal Windows fonts.", 0, false);
+    }
+  }
+
+  function switchLanguage(nextLang) {
+    if (!LANG_META[nextLang]) return;
+    state.language = nextLang;
+    el("langSinhalaBtn").classList.toggle("active", nextLang === "si");
+    el("langEnglishBtn").classList.toggle("active", nextLang === "en");
+    el("langTamilBtn").classList.toggle("active", nextLang === "ta");
+
+    if (el("generateBtn") && !el("generateBtn").disabled) {
+      el("generateBtn").textContent = LANG_META[nextLang].generateBtn;
+    }
+    if (el("fillerCleanupLabel")) {
+      el("fillerCleanupLabel").textContent = LANG_META[nextLang].fillerLabel;
+    }
+    window.VoxGeminiService.saveConfig({ defaultLanguage: nextLang });
+    renderPresetGrid();
+    renderTranscriptList();
+    setStatus("Caption language set to " + LANG_META[nextLang].label + ".", 0, false);
+  }
+
+  /**
+   * Queries Premiere Pro ExtendScript immediately for the active source mode:
+   * Selected Clips / Selected Sequence / In-Out Range.
+   */
+  function inspectPremiereTarget(announceInStatus) {
+    var bar = el("premiereTargetBar");
+    var dot = el("premiereHostDot");
+    var label = el("premiereHostLabel");
+    var detail = el("premiereTargetText");
+    if (!bar || !dot || !label || !detail) return;
+
+    if (!window.__adobe_cep__) {
+      bar.className = "premiere-target-bar warn";
+      dot.className = "host-dot warn";
+      label.textContent = "Outside Premiere Pro CEP";
+      detail.textContent = "Open inside Adobe Premiere Pro (Window > Extensions > VoXසිංහල) to read live timeline.";
+      return;
+    }
+
+    csInterface.evalScript('voxGetSequenceContext("' + state.sourceMode + '")', function (rawCtx) {
+      try {
+        var ctx = JSON.parse(rawCtx);
+        state.lastPremiereCtx = ctx;
+
+        if (!ctx.ok) {
+          bar.className = "premiere-target-bar warn";
+          dot.className = "host-dot warn";
+          label.textContent = ctx.sequenceName ? ("Premiere Connected · " + ctx.sequenceName) : "Premiere Connected · Action Needed";
+          detail.textContent = ctx.error || "Check Premiere Pro timeline selection.";
+          if (announceInStatus) {
+            setStatus(ctx.error || "Premiere Pro target not ready.", 0, true);
+          }
+          return;
+        }
+
+        bar.className = "premiere-target-bar ok";
+        dot.className = "host-dot online";
+
+        if (ctx.mode === "selected_clips") {
+          var count = ctx.selectedCount || (ctx.selectedClips ? ctx.selectedClips.length : 1);
+          label.textContent = "Premiere Connected · " + ctx.sequenceName;
+          detail.textContent = count > 1
+            ? (count + " clips selected · " + ctx.clipName + " (" + ctx.durationSeconds.toFixed(1) + "s total)")
+            : ("Selected Clip: " + ctx.clipName + " (" + formatShortTime(ctx.timelineStartSeconds) + " → " + formatShortTime(ctx.timelineEndSeconds) + ")");
+        } else if (ctx.mode === "selected_sequence") {
+          var segCount = ctx.audioSegments ? ctx.audioSegments.length : 0;
+          label.textContent = "Premiere Connected · " + ctx.sequenceName + " (" + ctx.fps + "fps)";
+          detail.textContent = "Full Sequence · " + formatShortTime(ctx.durationSeconds) + " · " + segCount + " unmuted audio clip(s)";
+        } else {
+          var ioCount = ctx.audioSegments ? ctx.audioSegments.length : 0;
+          label.textContent = "Premiere Connected · " + ctx.sequenceName;
+          detail.textContent = "In-Out Range: " + formatShortTime(ctx.rangeInSeconds) + " → " + formatShortTime(ctx.rangeOutSeconds) +
+            " (" + ctx.durationSeconds.toFixed(1) + "s · " + ioCount + " clip(s))";
+        }
+
+        if (announceInStatus) {
+          setStatus("Target synced: " + detail.textContent, 0, false);
+        }
+      } catch (e) {
+        bar.className = "premiere-target-bar warn";
+        dot.className = "host-dot offline";
+        label.textContent = "Premiere Bridge Error";
+        detail.textContent = "Could not parse ExtendScript response.";
+      }
+    });
+  }
+
+  function renderPresetGrid() {
+    var grid = el("presetGrid");
+    if (!grid) return;
+    grid.innerHTML = "";
+
+    window.VOX_STYLE_PRESETS.forEach(function (preset) {
+      var card = document.createElement("button");
+      card.type = "button";
+      card.className = "preset-card" + (state.selectedPresetId === preset.id ? " active" : "");
+
+      var words = (preset.sampleWordsByLang && preset.sampleWordsByLang[state.language]) || preset.sampleWords;
+      var previewHtml = words.map(function (w, idx) {
+        if (idx === preset.activeWordIndex) {
+          if (preset.id === "box-highlight") {
+            return '<span style="color:#FFFFFF;background:' + preset.settings.highlightColor + ';padding:0 4px;border-radius:4px;font-weight:700;">' + w + "</span>";
+          }
+          return '<span style="color:' + preset.settings.highlightColor + ';font-weight:700;">' + w + "</span>";
+        }
+        return '<span style="color:' + preset.settings.textColor + ';">' + w + "</span>";
+      }).join(" ");
+
+      card.innerHTML =
+        '<div class="preset-preview" style="font-family:\'' + preset.settings.fontFamily + '\',\'Noto Sans Sinhala\',\'Noto Sans Tamil\',\'Nirmala UI\',sans-serif;">' + previewHtml + "</div>" +
+        '<div class="preset-name">' + preset.name + "</div>";
+
+      card.addEventListener("click", function () {
+        state.selectedPresetId = preset.id;
+        state.settings = Object.assign({}, preset.settings, { timingOffset: state.settings.timingOffset || 0 });
+        syncControlsFromState();
+        renderPresetGrid();
+        renderCustomPresets();
+      });
+
+      grid.appendChild(card);
+    });
+  }
+
+  function renderCustomPresets() {
+    var list = el("customPresetsList");
+    if (!list) return;
+    list.innerHTML = "";
+
+    if (!state.customPresets || state.customPresets.length === 0) {
+      var empty = document.createElement("div");
+      empty.className = "status-text";
+      empty.textContent = "Save your current font, glow, and shadow settings for reuse.";
+      list.appendChild(empty);
+      return;
+    }
+
+    state.customPresets.forEach(function (cp) {
+      var row = document.createElement("div");
+      row.className = "custom-preset-row" + (state.selectedPresetId === cp.id ? " active" : "");
+
+      var loadBtn = document.createElement("button");
+      loadBtn.type = "button";
+      loadBtn.className = "custom-preset-load";
+      loadBtn.textContent = cp.name;
+      loadBtn.addEventListener("click", function () {
+        state.selectedPresetId = cp.id;
+        state.settings = Object.assign({}, cp.settings);
+        syncControlsFromState();
+        renderPresetGrid();
+        renderCustomPresets();
+        setStatus("Loaded custom preset: " + cp.name, 0, false);
+      });
+
+      var delBtn = document.createElement("button");
+      delBtn.type = "button";
+      delBtn.className = "seg-delete-btn";
+      delBtn.textContent = "×";
+      delBtn.title = "Delete preset";
+      delBtn.addEventListener("click", function () {
+        state.customPresets = state.customPresets.filter(function (item) { return item.id !== cp.id; });
+        window.VoxGeminiService.saveConfig({ customPresets: state.customPresets });
+        if (state.selectedPresetId === cp.id) state.selectedPresetId = "";
+        renderCustomPresets();
+      });
+
+      row.appendChild(loadBtn);
+      row.appendChild(delBtn);
+      list.appendChild(row);
+    });
+  }
+
+  function updateTranscriptActionButtons() {
+    var empty = state.segments.length === 0;
+    if (el("exportSrtBtn")) el("exportSrtBtn").disabled = empty;
+    if (el("exportJsonBtn")) el("exportJsonBtn").disabled = empty;
+    if (el("applyTimelineBtn")) el("applyTimelineBtn").disabled = empty;
+    if (el("captionCountHint")) {
+      el("captionCountHint").textContent = state.segments.length + (state.segments.length === 1 ? " line" : " lines");
+    }
+  }
+
+  function renderTranscriptList() {
+    var list = el("transcriptList");
+    if (!list) return;
+    list.innerHTML = "";
+    updateTranscriptActionButtons();
+
+    if (state.segments.length === 0) {
+      var emptyMsg = document.createElement("div");
+      emptyMsg.className = "status-text";
+      emptyMsg.style.textAlign = "center";
+      emptyMsg.style.padding = "14px 0";
+      emptyMsg.textContent = "No caption segments yet.";
+      list.appendChild(emptyMsg);
+      return;
+    }
+
+    state.segments.forEach(function (seg, idx) {
+      var row = document.createElement("div");
+      row.className = "transcript-row";
+
+      var timeRow = document.createElement("div");
+      timeRow.className = "transcript-times";
+
+      var indexLabel = document.createElement("span");
+      indexLabel.className = "seg-index";
+      indexLabel.textContent = "#" + (idx + 1);
+
+      var startInput = document.createElement("input");
+      startInput.type = "number";
+      startInput.step = "0.05";
+      startInput.value = seg.start.toFixed(2);
+      startInput.className = "time-input";
+      startInput.addEventListener("change", function () {
+        var nextStart = Math.max(0, parseFloat(startInput.value) || 0);
+        state.segments[idx].start = nextStart;
+        if (state.segments[idx].end < nextStart + 0.2) {
+          state.segments[idx].end = Number((nextStart + 0.2).toFixed(2));
+          endInput.value = state.segments[idx].end.toFixed(2);
+        }
+      });
+
+      var endInput = document.createElement("input");
+      endInput.type = "number";
+      endInput.step = "0.05";
+      endInput.value = seg.end.toFixed(2);
+      endInput.className = "time-input";
+      endInput.addEventListener("change", function () {
+        var nextEnd = Math.max(state.segments[idx].start + 0.2, parseFloat(endInput.value) || 0.5);
+        state.segments[idx].end = nextEnd;
+        endInput.value = nextEnd.toFixed(2);
+      });
+
+      var delBtn = document.createElement("button");
+      delBtn.type = "button";
+      delBtn.className = "seg-delete-btn";
+      delBtn.textContent = "×";
+      delBtn.title = "Delete segment";
+      delBtn.addEventListener("click", function () {
+        state.segments.splice(idx, 1);
+        renderTranscriptList();
+      });
+
+      timeRow.appendChild(indexLabel);
+      timeRow.appendChild(startInput);
+      timeRow.appendChild(endInput);
+      timeRow.appendChild(delBtn);
+
+      var textArea = document.createElement("textarea");
+      textArea.rows = 2;
+      textArea.className = "seg-textarea";
+      textArea.value = seg.text;
+
+      var cleanedEl = document.createElement("p");
+      cleanedEl.className = "cleaned-preview";
+
+      function refreshCleanedHint() {
+        var cleaned = window.VoxGeminiService.cleanFillerWords(state.segments[idx].text, state.language);
+        if (state.cleanFillers && cleaned !== state.segments[idx].text) {
+          cleanedEl.textContent = "Cleaned: " + cleaned;
+          cleanedEl.style.display = "block";
+        } else {
+          cleanedEl.style.display = "none";
+        }
+      }
+
+      textArea.addEventListener("input", function () {
+        state.segments[idx].text = textArea.value;
+        refreshCleanedHint();
+      });
+
+      refreshCleanedHint();
+      row.appendChild(timeRow);
+      row.appendChild(textArea);
+      row.appendChild(cleanedEl);
+      list.appendChild(row);
+    });
+  }
+
+  function updateShadowControlsEnabled() {
+    var enabled = Boolean(state.settings.dropShadowEnabled);
+    var shadowNodes = document.querySelectorAll(".shadow-ctrl");
+    for (var i = 0; i < shadowNodes.length; i++) {
+      if (enabled) {
+        shadowNodes[i].classList.remove("is-disabled");
+      } else {
+        shadowNodes[i].classList.add("is-disabled");
+      }
+    }
+  }
+
+  function ensureFontOptionExists(fontName) {
+    var sel = el("fontSelect");
+    if (!sel || !fontName) return;
+    for (var i = 0; i < sel.options.length; i++) {
+      if (sel.options[i].value === fontName) return;
+    }
+    var opt = document.createElement("option");
+    opt.value = fontName;
+    opt.textContent = fontName;
+    sel.appendChild(opt);
+  }
+
+  function syncControlsFromState() {
+    var s = state.settings;
+    ensureFontOptionExists(s.fontFamily);
+    if (window.VoxFontScanner && state.localFontMap[s.fontFamily]) {
+      window.VoxFontScanner.ensureLocalFontCss(s.fontFamily, state.localFontMap[s.fontFamily]);
+    }
+
+    var map = {
+      fontSelect: s.fontFamily,
+      fontSizeRange: s.fontSize,
+      wordsPerGroupRange: s.wordsPerGroup,
+      textColorPicker: s.textColor,
+      highlightColorPicker: s.highlightColor,
+      baseTintPicker: s.baseTintColor,
+      baseTintOpacityRange: s.baseTintOpacity || 0,
+      strokeColorPicker: s.strokeColor,
+      strokeWidthRange: s.strokeWidth,
+      glowIntensityRange: s.glowIntensity,
+      glowRadiusRange: s.glowRadius,
+      glowSpreadRange: s.glowSpread,
+      dropShadowToggle: s.dropShadowEnabled,
+      shadowColorPicker: s.shadowColor,
+      shadowAngleRange: s.shadowAngle,
+      shadowDistanceRange: s.shadowDistance,
+      shadowBlurRange: s.shadowBlur,
+      shadowOpacityRange: s.shadowOpacity,
+      animationStyleSelect: s.animationStyle,
+      animationSpeedRange: s.animationSpeed,
+      timingOffsetRange: s.timingOffset,
+      positionSelect: s.position,
+      alignmentSelect: s.alignment,
+      maxLinesSelect: String(s.maxLines)
+    };
+
+    Object.keys(map).forEach(function (id) {
+      var node = el(id);
+      if (!node) return;
+      if (node.type === "checkbox") {
+        node.checked = Boolean(map[id]);
+      } else {
+        node.value = map[id];
+      }
+    });
+
+    if (el("fontSizeVal")) el("fontSizeVal").textContent = s.fontSize + "px";
+    if (el("wordsPerGroupVal")) el("wordsPerGroupVal").textContent = String(s.wordsPerGroup);
+    if (el("baseTintOpacityVal")) el("baseTintOpacityVal").textContent = (s.baseTintOpacity || 0) + "%";
+    if (el("strokeWidthVal")) el("strokeWidthVal").textContent = s.strokeWidth + "px";
+    if (el("glowIntensityVal")) el("glowIntensityVal").textContent = s.glowIntensity + "%";
+    if (el("glowRadiusVal")) el("glowRadiusVal").textContent = s.glowRadius + "px";
+    if (el("glowSpreadVal")) el("glowSpreadVal").textContent = s.glowSpread + "%";
+    if (el("shadowAngleVal")) el("shadowAngleVal").textContent = s.shadowAngle + "°";
+    if (el("shadowDistanceVal")) el("shadowDistanceVal").textContent = s.shadowDistance + "px";
+    if (el("shadowBlurVal")) el("shadowBlurVal").textContent = s.shadowBlur + "px";
+    if (el("shadowOpacityVal")) el("shadowOpacityVal").textContent = s.shadowOpacity + "%";
+    if (el("animationSpeedVal")) el("animationSpeedVal").textContent = Number(s.animationSpeed).toFixed(2) + "x";
+    if (el("timingOffsetVal")) el("timingOffsetVal").textContent = (s.timingOffset >= 0 ? "+" : "") + Number(s.timingOffset).toFixed(2) + "s";
+
+    updateShadowControlsEnabled();
+  }
+
+  function bindControl(id, settingKey, parser, labelId, suffix, onAfterUpdate) {
+    var node = el(id);
+    if (!node) return;
+    var eventName = (node.tagName === "SELECT" || node.type === "checkbox") ? "change" : "input";
+    node.addEventListener(eventName, function () {
+      var val = node.type === "checkbox" ? node.checked : parser(node.value);
+      state.settings[settingKey] = val;
+      if (labelId && el(labelId)) {
+        var formatted = settingKey === "animationSpeed"
+          ? Number(val).toFixed(2)
+          : settingKey === "timingOffset"
+          ? ((val >= 0 ? "+" : "") + Number(val).toFixed(2))
+          : String(val);
+        el(labelId).textContent = formatted + (suffix || "");
+      }
+      if (typeof onAfterUpdate === "function") onAfterUpdate(val);
+    });
+  }
+
+  function buildExtractionQueue(ctx) {
+    if (ctx.mode === "selected_clips") {
+      var clips = Array.isArray(ctx.selectedClips) && ctx.selectedClips.length > 0
+        ? ctx.selectedClips
+        : [{
+            clipName: ctx.clipName || "Selected Clip",
+            mediaPath: ctx.mediaPath,
+            extractStartSeconds: ctx.sourceInSeconds || 0,
+            extractDurationSeconds: ctx.durationSeconds || 10,
+            timelineStartSeconds: ctx.timelineStartSeconds || 0
+          }];
+      return clips.map(function (c) {
+        return {
+          label: c.clipName || "Clip",
+          mediaPath: c.mediaPath,
+          startSec: Number(c.extractStartSeconds != null ? c.extractStartSeconds : c.sourceInSeconds) || 0,
+          durationSec: Math.max(0.25, Number(c.extractDurationSeconds != null ? c.extractDurationSeconds : c.durationSeconds) || 10),
+          timelineOffsetSec: Number(c.timelineStartSeconds) || 0
+        };
+      });
+    }
+
+    var audioSegs = Array.isArray(ctx.audioSegments) ? ctx.audioSegments : [];
+    return audioSegs.map(function (seg) {
+      return {
+        label: seg.clipName || "Audio Segment",
+        mediaPath: seg.mediaPath,
+        startSec: Number(seg.extractStartSeconds != null ? seg.extractStartSeconds : seg.sourceInSeconds) || 0,
+        durationSec: Math.max(0.25, Number(seg.extractDurationSeconds) || 10),
+        timelineOffsetSec: Number(seg.timelineStartSeconds) || 0
+      };
+    });
+  }
+
+  async function runTranscription() {
+    var cfg = window.VoxGeminiService.loadConfig();
+    if (!cfg.geminiApiKey) {
+      setStatus("Missing Gemini API Key. Click 'Change Key' first.", 0, true);
+      el("apiKeyModal").classList.remove("hidden");
+      return;
+    }
+
+    var langName = (LANG_META[state.language] && LANG_META[state.language].label) || "Sinhala";
+    activeAbortController = new AbortController();
+    el("cancelBtn").disabled = false;
+    el("generateBtn").disabled = true;
+    setStatus("Inspecting active Premiere Pro timeline...", 12, false);
+
+    csInterface.evalScript('voxGetSequenceContext("' + state.sourceMode + '")', async function (rawCtx) {
+      var cleanupQueue = [];
+      try {
+        var ctx = JSON.parse(rawCtx);
+        if (!ctx.ok) {
+          throw new Error(ctx.error || "Failed to read Premiere Pro timeline.");
+        }
+
+        inspectPremiereTarget(false);
+        var queue = buildExtractionQueue(ctx);
+        if (queue.length === 0) {
+          throw new Error("No extractable audio clips found in the selected source.");
+        }
+
+        var selectedModel = el("modelSelect") ? el("modelSelect").value : (cfg.model || window.VoxGeminiService.DEFAULT_MODEL);
+        var allSegments = [];
+
+        for (var i = 0; i < queue.length; i++) {
+          if (activeAbortController.signal.aborted) {
+            throw new Error("Transcription cancelled by user.");
+          }
+          var item = queue[i];
+          var stepBase = 15 + Math.round((i / queue.length) * 75);
+
+          setStatus("Extracting 16kHz mono audio (" + (i + 1) + "/" + queue.length + "): " + item.label + "...", stepBase, false);
+          var extractorResult = await window.VoxAudioExtractor.extractAudioOnly({
+            mediaPath: item.mediaPath,
+            startSec: item.startSec,
+            durationSec: item.durationSec,
+            extensionRoot: csInterface.getSystemPath(CSInterface.SystemPath.EXTENSION),
+            signal: activeAbortController.signal
+          });
+          cleanupQueue.push(extractorResult.cleanup);
+
+          setStatus("Transcribing " + langName + " speech (" + (i + 1) + "/" + queue.length + ")...", stepBase + 15, false);
+          var segs = await window.VoxGeminiService.transcribeAudioFile({
+            audioFilePath: extractorResult.audioFilePath,
+            mimeType: extractorResult.mimeType,
+            apiKey: cfg.geminiApiKey,
+            model: selectedModel,
+            language: state.language,
+            wordsPerGroup: state.settings.wordsPerGroup,
+            cleanFillers: state.cleanFillers,
+            signal: activeAbortController.signal
+          });
+
+          segs.forEach(function (s) {
+            var offset = item.timelineOffsetSec;
+            allSegments.push({
+              id: "seg-tmp",
+              start: Number((s.start + offset).toFixed(2)),
+              end: Number((s.end + offset).toFixed(2)),
+              speaker: s.speaker || "",
+              text: s.text,
+              words: Array.isArray(s.words)
+                ? s.words.map(function (w) {
+                    return {
+                      word: w.word,
+                      start: Number((w.start + offset).toFixed(2)),
+                      end: Number((w.end + offset).toFixed(2))
+                    };
+                  })
+                : []
+            });
+          });
+        }
+
+        allSegments.sort(function (a, b) { return a.start - b.start; });
+        state.segments = allSegments.map(function (s, idx) {
+          s.id = "seg-" + (idx + 1);
+          return s;
+        });
+
+        renderTranscriptList();
+        setStatus("Completed: " + state.segments.length + " " + langName + " caption segments generated.", 100, false);
+      } catch (err) {
+        var isCancel = activeAbortController && activeAbortController.signal.aborted;
+        setStatus(err.message || "Transcription failed.", 0, !isCancel);
+      } finally {
+        cleanupQueue.forEach(function (fn) {
+          try { if (typeof fn === "function") fn(); } catch (e) {}
+        });
+        el("generateBtn").disabled = false;
+        el("generateBtn").textContent = (LANG_META[state.language] && LANG_META[state.language].generateBtn) || "Generate Captions";
+        el("cancelBtn").disabled = true;
+        activeAbortController = null;
+      }
+    });
+  }
+
+  function saveExportFile(defaultFilename, contentStr, mimeType) {
+    if (window.cep && window.cep.fs && typeof window.cep.fs.showSaveDialogEx === "function" && fs) {
+      try {
+        var ext = path ? path.extname(defaultFilename).replace(".", "") : "";
+        var dlg = window.cep.fs.showSaveDialogEx("Save " + defaultFilename, "", [ext], defaultFilename);
+        if (dlg && dlg.err === 0 && dlg.data) {
+          fs.writeFileSync(dlg.data, contentStr, "utf8");
+          setStatus("Saved: " + dlg.data, 100, false);
+          return;
+        }
+        if (dlg && !dlg.data) {
+          return;
+        }
+      } catch (e) {}
+    }
+    var blob = new Blob([contentStr], { type: mimeType });
+    var url = URL.createObjectURL(blob);
+    var a = document.createElement("a");
+    a.href = url;
+    a.download = defaultFilename;
+    a.click();
+    setTimeout(function () { URL.revokeObjectURL(url); }, 1000);
+    setStatus("Exported " + defaultFilename, 100, false);
+  }
+
+  function applyToPremiereTimeline() {
+    if (state.segments.length === 0) {
+      setStatus("Generate or add caption lines first.", 0, true);
+      return;
+    }
+    if (!fs || !path || !os) {
+      setStatus("File system unavailable outside Adobe CEP runtime.", 0, true);
+      return;
+    }
+    try {
+      var tempDir = path.join(os.tmpdir(), "VoXSinhala_by_kxcore");
+      if (!fs.existsSync(tempDir)) fs.mkdirSync(tempDir, { recursive: true });
+      var srtPath = path.join(tempDir, "VoXSinhala_Captions_" + Date.now() + ".srt");
+      fs.writeFileSync(srtPath, "\uFEFF" + buildSrtContent(), "utf8");
+
+      var escapedPath = srtPath.replace(/\\/g, "\\\\");
+      var styleJson = JSON.stringify(state.settings).replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+      csInterface.evalScript('voxApplyCaptionsToTimeline("' + escapedPath + '", 0, "' + styleJson + '")', function (resRaw) {
+        try {
+          var res = JSON.parse(resRaw);
+          if (res.ok) {
+            setStatus(res.note || "Captions applied to Premiere Pro timeline.", 100, false);
+          } else {
+            setStatus(res.error || "Could not attach captions to timeline.", 0, true);
+          }
+        } catch (e) {
+          setStatus("Timeline bridge response error.", 0, true);
+        }
+      });
+    } catch (err) {
+      setStatus("Failed to write SRT: " + err.message, 0, true);
+    }
+  }
+
+  function applyCustomFont(customVal) {
+    var input = el("customFontInput");
+    var val = (typeof customVal === "string" ? customVal : (input ? input.value : "")).trim();
+    if (!val) return;
+    state.settings.fontFamily = val;
+    ensureFontOptionExists(val);
+    if (el("fontSelect")) el("fontSelect").value = val;
+    if (input && typeof customVal !== "string") input.value = "";
+    setStatus("Applied font: " + val, 0, false);
+  }
+
+  function handleBrowseFontFile() {
+    if (window.cep && window.cep.fs && typeof window.cep.fs.showOpenDialogEx === "function" && window.VoxFontScanner) {
+      try {
+        var dlg = window.cep.fs.showOpenDialogEx(false, false, "Select Local Font (.ttf / .otf)", "", ["ttf", "otf", "ttc"]);
+        if (dlg && dlg.err === 0 && dlg.data && dlg.data.length > 0) {
+          var filePath = dlg.data[0];
+          var family = window.VoxFontScanner.inspectFontFile(filePath);
+          if (family) {
+            state.localFontMap[family] = filePath;
+            applyCustomFont(family);
+            return;
+          }
+        }
+      } catch (e) {}
+    }
+    if (el("fontFileInput")) {
+      el("fontFileInput").click();
+    }
+  }
+
+  function saveCurrentAsCustomPreset() {
+    var input = el("newPresetNameInput");
+    if (!input) return;
+    var name = (input.value || "").trim();
+    if (!name) return;
+
+    var nextPreset = {
+      id: "custom-" + Date.now(),
+      name: name,
+      createdAt: new Date().toISOString(),
+      settings: Object.assign({}, state.settings)
+    };
+    state.customPresets = [nextPreset].concat(state.customPresets || []);
+    state.selectedPresetId = nextPreset.id;
+    window.VoxGeminiService.saveConfig({ customPresets: state.customPresets });
+    input.value = "";
+    renderPresetGrid();
+    renderCustomPresets();
+    setStatus("Saved custom preset: " + name, 0, false);
+  }
+
+  function switchSourceMode(nextMode) {
+    state.sourceMode = nextMode;
+    el("sourceSelectedBtn").classList.toggle("active", nextMode === "selected_clips");
+    el("sourceSequenceBtn").classList.toggle("active", nextMode === "selected_sequence");
+    el("sourceInOutBtn").classList.toggle("active", nextMode === "in_out_range");
+    inspectPremiereTarget(true);
+  }
+
+  function init() {
+    var cfg = window.VoxGeminiService.loadConfig();
+    state.customPresets = Array.isArray(cfg.customPresets) ? cfg.customPresets : [];
+    if (cfg.defaultFont) {
+      state.settings.fontFamily = cfg.defaultFont;
+    }
+    if (cfg.defaultLanguage && LANG_META[cfg.defaultLanguage]) {
+      state.language = cfg.defaultLanguage;
+    }
+
+    updateApiBadge();
+    populateLocalPcFonts(false);
+    renderPresetGrid();
+    renderCustomPresets();
+    syncControlsFromState();
+    switchLanguage(state.language);
+
+    el("langSinhalaBtn").addEventListener("click", function () { switchLanguage("si"); });
+    el("langEnglishBtn").addEventListener("click", function () { switchLanguage("en"); });
+    el("langTamilBtn").addEventListener("click", function () { switchLanguage("ta"); });
+
+    el("sourceSelectedBtn").addEventListener("click", function () { switchSourceMode("selected_clips"); });
+    el("sourceSequenceBtn").addEventListener("click", function () { switchSourceMode("selected_sequence"); });
+    el("sourceInOutBtn").addEventListener("click", function () { switchSourceMode("in_out_range"); });
+    el("refreshPremiereBtn").addEventListener("click", function () { inspectPremiereTarget(true); });
+
+    if (el("scanFontsBtn")) {
+      el("scanFontsBtn").addEventListener("click", function () { populateLocalPcFonts(true); });
+    }
+    if (el("browseFontFileBtn")) {
+      el("browseFontFileBtn").addEventListener("click", handleBrowseFontFile);
+    }
+    if (el("fontFileInput")) {
+      el("fontFileInput").addEventListener("change", function (e) {
+        var file = e.target.files && e.target.files[0];
+        if (!file) return;
+        if (file.path && window.VoxFontScanner) {
+          var family = window.VoxFontScanner.inspectFontFile(file.path);
+          if (family) {
+            state.localFontMap[family] = file.path;
+            applyCustomFont(family);
+          }
+        } else {
+          var fallbackName = file.name.replace(/\.(ttf|otf|ttc|woff|woff2)$/i, "");
+          applyCustomFont(fallbackName);
+        }
+        e.target.value = "";
+      });
+    }
+
+    if (el("modelSelect")) {
+      el("modelSelect").addEventListener("change", function (e) {
+        window.VoxGeminiService.saveConfig({ model: e.target.value });
+      });
+    }
+
+    el("generateBtn").addEventListener("click", runTranscription);
+    el("cancelBtn").addEventListener("click", function () {
+      if (activeAbortController) activeAbortController.abort();
+    });
+
+    el("changeKeyBtn").addEventListener("click", function () {
+      var latest = window.VoxGeminiService.loadConfig();
+      el("apiKeyInput").value = latest.geminiApiKey || "";
+      el("apiKeyModal").classList.remove("hidden");
+    });
+
+    el("closeKeyModalBtn").addEventListener("click", function () {
+      el("apiKeyModal").classList.add("hidden");
+    });
+
+    el("saveKeyBtn").addEventListener("click", function () {
+      var key = el("apiKeyInput").value.trim();
+      window.VoxGeminiService.saveConfig({ geminiApiKey: key });
+      updateApiBadge();
+      el("apiKeyModal").classList.add("hidden");
+      setStatus("Gemini API key saved to config.json.", 100, false);
+    });
+
+    el("testConnectionBtn").addEventListener("click", async function () {
+      var latest = window.VoxGeminiService.loadConfig();
+      var model = el("modelSelect") ? el("modelSelect").value : latest.model;
+      setStatus("Testing Gemini API & Premiere Pro bridge...", 50, false);
+      inspectPremiereTarget(false);
+      try {
+        var res = await window.VoxGeminiService.testConnection(latest.geminiApiKey, model);
+        setStatus("Gemini Connection OK (" + res.model + ").", 100, false);
+        updateApiBadge();
+      } catch (err) {
+        setStatus("Connection failed: " + err.message, 0, true);
+      }
+    });
+
+    el("fillerCleanupToggle").addEventListener("change", function (e) {
+      state.cleanFillers = e.target.checked;
+      renderTranscriptList();
+    });
+
+    el("addLineBtn").addEventListener("click", function () {
+      var meta = LANG_META[state.language] || LANG_META.si;
+      var lastEnd = state.segments.length > 0 ? state.segments[state.segments.length - 1].end : 0;
+      state.segments.push({
+        id: "seg-" + Date.now(),
+        start: Number((lastEnd + 0.15).toFixed(2)),
+        end: Number((lastEnd + 2.4).toFixed(2)),
+        speaker: meta.defaultSpeaker,
+        text: meta.defaultLine
+      });
+      renderTranscriptList();
+    });
+
+    el("exportSrtBtn").addEventListener("click", function () {
+      saveExportFile("VoXSinhala_captions.srt", "\uFEFF" + buildSrtContent(), "text/plain;charset=utf-8");
+    });
+
+    el("exportJsonBtn").addEventListener("click", function () {
+      var payload = JSON.stringify({ language: state.language, preset: state.selectedPresetId, settings: state.settings, segments: state.segments }, null, 2);
+      saveExportFile("VoXSinhala_backup.json", payload, "application/json;charset=utf-8");
+    });
+
+    el("applyTimelineBtn").addEventListener("click", applyToPremiereTimeline);
+
+    if (el("applyCustomFontBtn")) {
+      el("applyCustomFontBtn").addEventListener("click", function () { applyCustomFont(); });
+    }
+    if (el("customFontInput")) {
+      el("customFontInput").addEventListener("keydown", function (e) {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          applyCustomFont();
+        }
+      });
+    }
+
+    if (el("saveCustomPresetBtn")) {
+      el("saveCustomPresetBtn").addEventListener("click", saveCurrentAsCustomPreset);
+    }
+    if (el("newPresetNameInput")) {
+      el("newPresetNameInput").addEventListener("keydown", function (e) {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          saveCurrentAsCustomPreset();
+        }
+      });
+    }
+
+    bindControl("fontSelect", "fontFamily", String, null, null, function (val) {
+      if (window.VoxFontScanner && state.localFontMap[val]) {
+        window.VoxFontScanner.ensureLocalFontCss(val, state.localFontMap[val]);
+      }
+    });
+    bindControl("fontSizeRange", "fontSize", Number, "fontSizeVal", "px");
+    bindControl("wordsPerGroupRange", "wordsPerGroup", Number, "wordsPerGroupVal", "");
+    bindControl("textColorPicker", "textColor", String);
+    bindControl("highlightColorPicker", "highlightColor", String);
+    bindControl("baseTintPicker", "baseTintColor", String);
+    bindControl("baseTintOpacityRange", "baseTintOpacity", Number, "baseTintOpacityVal", "%");
+    bindControl("strokeColorPicker", "strokeColor", String);
+    bindControl("strokeWidthRange", "strokeWidth", Number, "strokeWidthVal", "px");
+    bindControl("glowIntensityRange", "glowIntensity", Number, "glowIntensityVal", "%");
+    bindControl("glowRadiusRange", "glowRadius", Number, "glowRadiusVal", "px");
+    bindControl("glowSpreadRange", "glowSpread", Number, "glowSpreadVal", "%");
+    bindControl("dropShadowToggle", "dropShadowEnabled", Boolean, null, null, updateShadowControlsEnabled);
+    bindControl("shadowColorPicker", "shadowColor", String);
+    bindControl("shadowAngleRange", "shadowAngle", Number, "shadowAngleVal", "°");
+    bindControl("shadowDistanceRange", "shadowDistance", Number, "shadowDistanceVal", "px");
+    bindControl("shadowBlurRange", "shadowBlur", Number, "shadowBlurVal", "px");
+    bindControl("shadowOpacityRange", "shadowOpacity", Number, "shadowOpacityVal", "%");
+    bindControl("animationStyleSelect", "animationStyle", String);
+    bindControl("animationSpeedRange", "animationSpeed", Number, "animationSpeedVal", "x");
+    bindControl("timingOffsetRange", "timingOffset", Number, "timingOffsetVal", "s");
+    bindControl("positionSelect", "position", String);
+    bindControl("alignmentSelect", "alignment", String);
+    bindControl("maxLinesSelect", "maxLines", Number);
+
+    // Sync Premiere Pro target state automatically on startup, focus, and CEP sequence events
+    inspectPremiereTarget(false);
+    window.addEventListener("focus", function () { inspectPremiereTarget(false); });
+    csInterface.addEventListener("com.adobe.csxs.events.SequenceSelectionChanged", function () {
+      inspectPremiereTarget(false);
+    });
+    csInterface.addEventListener("com.adobe.csxs.events.SequenceChanged", function () {
+      inspectPremiereTarget(false);
+    });
+  }
+
+  document.addEventListener("DOMContentLoaded", init);
+})();

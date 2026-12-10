@@ -1,0 +1,67 @@
+@echo off
+setlocal enabledelayedexpansion
+
+echo ============================================================================
+echo   VoXSinhala by kxcore - Universal Windows Setup Builder
+echo ============================================================================
+echo.
+
+set "SCRIPT_DIR=%~dp0"
+set "EXT_ROOT=%SCRIPT_DIR%.."
+set "BIN_DIR=%EXT_ROOT%\bin"
+set "FFMPEG_EXE=%BIN_DIR%\ffmpeg.exe"
+
+:: 1. Ensure ffmpeg.exe is bundled inside ..\bin so Setup.exe works on ANY PC
+if not exist "%FFMPEG_EXE%" (
+  echo [1/3] ffmpeg.exe not found in bin\. Downloading static Windows build...
+  if not exist "%BIN_DIR%" mkdir "%BIN_DIR%"
+  powershell -NoProfile -ExecutionPolicy Bypass -Command ^
+    "$ProgressPreference='SilentlyContinue'; " ^
+    "$zip = Join-Path $env:TEMP 'ffmpeg_essentials.zip'; " ^
+    "$ext = Join-Path $env:TEMP 'ffmpeg_essentials_extract'; " ^
+    "Invoke-WebRequest -Uri 'https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip' -OutFile $zip; " ^
+    "if (Test-Path $ext) { Remove-Item $ext -Recurse -Force }; " ^
+    "Expand-Archive -Path $zip -DestinationPath $ext -Force; " ^
+    "$found = Get-ChildItem -Path $ext -Filter 'ffmpeg.exe' -Recurse | Select-Object -First 1; " ^
+    "if ($found) { Copy-Item $found.FullName '%FFMPEG_EXE%' -Force }; " ^
+    "Remove-Item $zip -Force -ErrorAction SilentlyContinue; " ^
+    "Remove-Item $ext -Recurse -Force -ErrorAction SilentlyContinue;"
+)
+
+if exist "%FFMPEG_EXE%" (
+  echo [OK] Bundled ffmpeg.exe ready: %FFMPEG_EXE%
+) else (
+  echo [WARN] Could not auto-download ffmpeg.exe. Setup will still build, and PCs with ffmpeg in PATH will work.
+)
+
+:: 2. Locate Inno Setup 6 Compiler (ISCC.exe)
+set "ISCC_EXE="
+if exist "%ProgramFiles(x86)%\Inno Setup 6\ISCC.exe" set "ISCC_EXE=%ProgramFiles(x86)%\Inno Setup 6\ISCC.exe"
+if not defined ISCC_EXE if exist "%ProgramFiles%\Inno Setup 6\ISCC.exe" set "ISCC_EXE=%ProgramFiles%\Inno Setup 6\ISCC.exe"
+if not defined ISCC_EXE (
+  for /f "delims=" %%i in ('where ISCC.exe 2^>nul') do set "ISCC_EXE=%%i"
+)
+
+if not defined ISCC_EXE (
+  echo.
+  echo [ERROR] Inno Setup 6 (ISCC.exe) was not found on this PC.
+  echo Download and install Inno Setup 6 from: https://jrsoftware.org/isdl.php
+  echo Then double-click Build_VoXSinhala_Setup.bat again.
+  pause
+  exit /b 1
+)
+
+:: 3. Compile Setup .exe
+echo [2/3] Compiling VoXSinhala_Setup.iss with Inno Setup...
+"%ISCC_EXE%" "%SCRIPT_DIR%VoXSinhala_Setup.iss"
+if errorlevel 1 (
+  echo [ERROR] Inno Setup compilation failed.
+  pause
+  exit /b 1
+)
+
+echo.
+echo [3/3] SUCCESS! Installer created at:
+echo       %SCRIPT_DIR%output\VoXSinhala_by_kxcore_Setup.exe
+echo.
+pause
