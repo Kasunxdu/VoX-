@@ -7,32 +7,29 @@
 function voxEscapeJsonString(str) {
   var s = String(str);
   var out = "";
-  var i, ch, code, hex;
+  var i, code, hex;
   for (i = 0; i < s.length; i++) {
-    ch = s.charAt(i);
-    if (ch === '"') {
+    code = s.charCodeAt(i);
+    if (code === 34) {
       out += '\\"';
-    } else if (ch === "\\") {
+    } else if (code === 92) {
       out += "\\\\";
-    } else if (ch === "\b") {
+    } else if (code === 8) {
       out += "\\b";
-    } else if (ch === "\f") {
+    } else if (code === 12) {
       out += "\\f";
-    } else if (ch === "\n") {
+    } else if (code === 10) {
       out += "\\n";
-    } else if (ch === "\r") {
+    } else if (code === 13) {
       out += "\\r";
-    } else if (ch === "\t") {
+    } else if (code === 9) {
       out += "\\t";
+    } else if (code < 32 || code === 8232 || code === 8233) {
+      hex = code.toString(16);
+      while (hex.length < 4) hex = "0" + hex;
+      out += "\\u" + hex;
     } else {
-      code = s.charCodeAt(i);
-      if (code < 32 || code === 8232 || code === 8233) {
-        hex = code.toString(16);
-        while (hex.length < 4) hex = "0" + hex;
-        out += "\\u" + hex;
-      } else {
-        out += ch;
-      }
+      out += s.charAt(i);
     }
   }
   return '"' + out + '"';
@@ -41,7 +38,11 @@ function voxEscapeJsonString(str) {
 function voxIsArray(val) {
   if (!val || typeof val !== "object") return false;
   if (val.constructor === Array) return true;
-  return Object.prototype.toString.call(val) === "[object Array]";
+  try {
+    return Object.prototype.toString.call(val) === "[object Array]";
+  } catch (eArr) {
+    return false;
+  }
 }
 
 function voxJsonStringify(obj) {
@@ -62,7 +63,7 @@ function voxJsonStringify(obj) {
     return voxEscapeJsonString(String(obj));
   }
 
-  var i, k, v, vt, parts;
+  var i, k, v, vt, parts, hasOwn;
   if (voxIsArray(obj)) {
     parts = [];
     for (i = 0; i < obj.length; i++) {
@@ -80,7 +81,11 @@ function voxJsonStringify(obj) {
   parts = [];
   for (k in obj) {
     try {
-      if (Object.prototype.hasOwnProperty.call(obj, k)) {
+      hasOwn = true;
+      if (typeof Object.prototype.hasOwnProperty === "function") {
+        hasOwn = Object.prototype.hasOwnProperty.call(obj, k);
+      }
+      if (hasOwn) {
         v = obj[k];
         vt = typeof v;
         if (vt === "undefined" || vt === "function" || vt === "unknown") {
@@ -105,28 +110,39 @@ function voxJsonParse(str) {
   if (typeof str !== "string") {
     throw new Error("Expected JSON string, got " + typeof str);
   }
-  var trimmed = str.replace(/^\uFEFF/, "").replace(/^[\s\u00A0]+|[\s\u00A0]+$/g, "");
+  var trimmed = str
+    .replace(/^\uFEFF/, "")
+    .replace(/^[\s\u00A0]+|[\s\u00A0]+$/g, "")
+    .replace(/\u2028/g, "\\u2028")
+    .replace(/\u2029/g, "\\u2029");
   if (!trimmed) {
     throw new Error("Empty JSON string.");
   }
   if (typeof JSON !== "undefined" && typeof JSON.parse === "function") {
-    return JSON.parse(trimmed);
+    try {
+      return JSON.parse(trimmed);
+    } catch (eNative) {}
   }
   return eval("(" + trimmed + ")");
 }
 
-if (typeof JSON === "undefined") {
-  JSON = {};
-}
-if (typeof JSON.stringify !== "function") {
-  JSON.stringify = voxJsonStringify;
-}
-if (typeof JSON.parse !== "function") {
-  JSON.parse = function (str) {
-    var trimmed = String(str || "").replace(/^\uFEFF/, "").replace(/^[\s\u00A0]+|[\s\u00A0]+$/g, "");
-    return eval("(" + trimmed + ")");
-  };
-}
+try {
+  if (typeof $.global !== "undefined") {
+    if (typeof $.global.JSON === "undefined") {
+      $.global.JSON = {
+        stringify: voxJsonStringify,
+        parse: voxJsonParse
+      };
+    } else {
+      if (typeof $.global.JSON.stringify !== "function") {
+        $.global.JSON.stringify = voxJsonStringify;
+      }
+      if (typeof $.global.JSON.parse !== "function") {
+        $.global.JSON.parse = voxJsonParse;
+      }
+    }
+  }
+} catch (eJsonInit) {}
 
 var VOX_TICKS_PER_SEC = 254016000000;
 var VOX_INVALID_TICKS = "-101606400000000";
@@ -1003,7 +1019,8 @@ function voxSyncAnimatedCaptions(clipsJson) {
       var pKey = String(spec.pngPath || "").toLowerCase();
       var projItem = itemByPath[pKey];
       if (!projItem) {
-        var baseName = String(spec.pngPath || "").split(/[\\/]/).pop().toLowerCase();
+        var pathParts = String(spec.pngPath || "").split(/[\\/]/);
+        var baseName = (pathParts.length > 0 ? String(pathParts[pathParts.length - 1]) : "").toLowerCase();
         projItem = itemByName[baseName] || itemByName[String(spec.id || "").toLowerCase()];
       }
       if (!projItem) continue;

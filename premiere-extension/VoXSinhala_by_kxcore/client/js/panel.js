@@ -242,13 +242,65 @@
     }
   }
 
+  function evalScriptRaw(script, cb) {
+    csInterface.evalScript(script, cb);
+  }
+
+  function loadHostScriptIntoExtendScript(hostJsxOsPath, callback) {
+    if (fs && hostJsxOsPath && !fs.existsSync(hostJsxOsPath)) {
+      callback("LOAD_ERR:Missing hostscript.jsx at " + hostJsxOsPath);
+      return;
+    }
+
+    var hostJsxPosix = String(hostJsxOsPath || "").replace(/\\/g, "/");
+    var escapedHostJsx = escapeForExtendScriptString(hostJsxPosix);
+    var evalFileCmd =
+      'try { ' +
+      'var voxHostFile = new File("' + escapedHostJsx + '"); ' +
+      'if (!voxHostFile.exists) { "LOAD_ERR:File not found: " + voxHostFile.fsName; } ' +
+      'else { $.evalFile(voxHostFile); "OK"; } ' +
+      '} catch (voxLoadErr) { "LOAD_ERR:" + String(voxLoadErr); }';
+
+    console.warn("[VoXSinhala Bridge] Attempting $.evalFile(new File(...)) host load:", hostJsxPosix);
+
+    evalScriptRaw(evalFileCmd, function (fileLoadRes) {
+      if (fileLoadRes === "OK") {
+        callback("OK");
+        return;
+      }
+
+      if (!fs || !hostJsxOsPath) {
+        callback(fileLoadRes);
+        return;
+      }
+
+      try {
+        var jsxSource = fs
+          .readFileSync(hostJsxOsPath, "utf8")
+          .replace(/^\uFEFF/, "")
+          .replace(/\r\n/g, "\n");
+        console.warn("[VoXSinhala Bridge] $.evalFile returned '" + formatRawExtendScriptPreview(fileLoadRes) + "'; attempting direct fs.readFileSync eval.");
+        evalScriptRaw(jsxSource + '\n;"OK";', function (directRes) {
+          if (directRes === "OK") {
+            callback("OK");
+          } else {
+            callback("evalFile=" + formatRawExtendScriptPreview(fileLoadRes) + " | direct=" + formatRawExtendScriptPreview(directRes));
+          }
+        });
+      } catch (fsErr) {
+        callback("evalFile=" + formatRawExtendScriptPreview(fileLoadRes) + " | fsErr=" + String(fsErr.message || fsErr));
+      }
+    });
+  }
+
   /**
    * Executes an ExtendScript expression and parses its JSON response.
-   * If Premiere Pro returns "EvalScript error." or "undefined" (e.g. hostscript.jsx not yet loaded),
-   * attempts a one-time $.evalFile recovery of host/hostscript.jsx and retries.
+   * If Premiere Pro returns "EvalScript error." or "undefined" (e.g. ExtendScript warming up or hostscript.jsx not loaded),
+   * probes the ExtendScript engine ("1+1"), retries startup briefly if needed, reloads host/hostscript.jsx, and retries.
    * Always surfaces the raw ExtendScript response in console and error strings if parsing fails.
    */
-  function evalExtendScriptJson(callLabel, script, callback) {
+  function evalExtendScriptJson(callLabel, script, callback, attemptCount) {
+    var attempt = typeof attemptCount === "number" ? attemptCount : 0;
     if (!window.__adobe_cep__) {
       if (typeof callback === "function") {
         callback({ ok: false, error: "Not running inside Adobe Premiere Pro CEP." }, "");
@@ -256,7 +308,7 @@
       return;
     }
 
-    csInterface.evalScript(script, function (raw) {
+    evalScriptRaw(script, function (raw) {
       var trimmed = typeof raw === "string" ? raw.trim() : "";
       var needsReload =
         trimmed === "EvalScript error." ||
@@ -269,39 +321,55 @@
         return;
       }
 
-      var extRoot = "";
-      try {
-        extRoot = csInterface.getSystemPath(CSInterface.SystemPath.EXTENSION) || "";
-      } catch (eRoot) {}
-
-      if (!extRoot || !path) {
-        var noRootParsed = parseExtendScriptJson(callLabel, raw);
-        if (typeof callback === "function") callback(noRootParsed, raw);
-        return;
-      }
-
-      var hostJsxPath = path.join(extRoot, "host", "hostscript.jsx").replace(/\\/g, "/");
-      var escapedHostJsx = escapeForExtendScriptString(hostJsxPath);
-      var reloadCmd = 'try { $.evalFile("' + escapedHostJsx + '"); "OK"; } catch (voxLoadErr) { "LOAD_ERR:" + String(voxLoadErr); }';
-
-      console.warn("[VoXSinhala Bridge] ExtendScript returned '" + formatRawExtendScriptPreview(raw) + "' for " + callLabel + "; attempting $.evalFile reload:", hostJsxPath);
-
-      csInterface.evalScript(reloadCmd, function (loadRes) {
-        if (loadRes !== "OK") {
-          console.error("[VoXSinhala Bridge] hostscript.jsx $.evalFile reload failed. Raw loadRes:", loadRes, "| Original raw:", raw);
-          var failParsed = {
+      evalScriptRaw("1+1", function (probeRes) {
+        if (String(probeRes).trim() !== "2") {
+          if (attempt < 2) {
+            console.warn("[VoXSinhala Bridge] ExtendScript engine not ready yet (1+1 -> " + formatRawExtendScriptPreview(probeRes) + "); retrying " + callLabel + "...");
+            setTimeout(function () {
+              evalExtendScriptJson(callLabel, script, callback, attempt + 1);
+            }, 350);
+            return;
+          }
+          console.error("[VoXSinhala Bridge] ExtendScript engine probe failed for " + callLabel + ". Probe:", probeRes, "| Raw:", raw);
+          var engineFail = {
             ok: false,
             parseError: true,
-            rawResponse: formatRawExtendScriptPreview(raw) + " | reload=" + formatRawExtendScriptPreview(loadRes),
-            error: "ExtendScript host load failed (" + callLabel + "). Raw: " + formatRawExtendScriptPreview(raw) + " [" + formatRawExtendScriptPreview(loadRes) + "]"
+            rawResponse: formatRawExtendScriptPreview(raw) + " | probe=" + formatRawExtendScriptPreview(probeRes),
+            error: "ExtendScript engine unavailable (" + callLabel + "). Raw: " + formatRawExtendScriptPreview(raw) + " [probe 1+1 -> " + formatRawExtendScriptPreview(probeRes) + "]"
           };
-          if (typeof callback === "function") callback(failParsed, raw);
+          if (typeof callback === "function") callback(engineFail, raw);
           return;
         }
 
-        csInterface.evalScript(script, function (retryRaw) {
-          var retryParsed = parseExtendScriptJson(callLabel, retryRaw);
-          if (typeof callback === "function") callback(retryParsed, retryRaw);
+        var extRoot = "";
+        try {
+          extRoot = csInterface.getSystemPath(CSInterface.SystemPath.EXTENSION) || "";
+        } catch (eRoot) {}
+
+        var hostJsxOsPath = extRoot && path ? path.join(extRoot, "host", "hostscript.jsx") : "";
+        if (!hostJsxOsPath) {
+          var noRootParsed = parseExtendScriptJson(callLabel, raw);
+          if (typeof callback === "function") callback(noRootParsed, raw);
+          return;
+        }
+
+        loadHostScriptIntoExtendScript(hostJsxOsPath, function (loadRes) {
+          if (loadRes !== "OK") {
+            console.error("[VoXSinhala Bridge] hostscript.jsx reload failed. LoadRes:", loadRes, "| Original raw:", raw);
+            var failParsed = {
+              ok: false,
+              parseError: true,
+              rawResponse: formatRawExtendScriptPreview(raw) + " | reload=" + formatRawExtendScriptPreview(loadRes),
+              error: "ExtendScript host load failed (" + callLabel + "). Raw: " + formatRawExtendScriptPreview(raw) + " [" + formatRawExtendScriptPreview(loadRes) + "]"
+            };
+            if (typeof callback === "function") callback(failParsed, raw);
+            return;
+          }
+
+          evalScriptRaw(script, function (retryRaw) {
+            var retryParsed = parseExtendScriptJson(callLabel, retryRaw);
+            if (typeof callback === "function") callback(retryParsed, retryRaw);
+          });
         });
       });
     });
