@@ -197,16 +197,29 @@
             try {
               var parsed = JSON.parse(raw);
               if (res.statusCode >= 400) {
-                var msg = (parsed && parsed.error && parsed.error.message) ? parsed.error.message : ("HTTP " + res.statusCode);
-                return reject(new Error(msg));
+                var apiMsg = (parsed && parsed.error && parsed.error.message) ? parsed.error.message : ("HTTP " + res.statusCode);
+                if (res.statusCode === 401 || res.statusCode === 403) {
+                  return reject(new Error("Gemini API key rejected (" + res.statusCode + "): " + apiMsg));
+                }
+                if (res.statusCode === 404) {
+                  return reject(new Error("Gemini model unavailable (404): " + apiMsg + " — try switching or adding 'gemini-3.5-flash-lite'."));
+                }
+                if (res.statusCode === 429) {
+                  return reject(new Error("Gemini rate limit/quota reached (429): " + apiMsg));
+                }
+                return reject(new Error(apiMsg));
               }
               resolve(parsed);
             } catch (parseErr) {
-              reject(new Error("Invalid JSON from Gemini API: " + raw.slice(0, 200)));
+              reject(new Error("Invalid JSON from Gemini API (HTTP " + res.statusCode + "): " + raw.slice(0, 200)));
             }
           });
         }
       );
+
+      req.setTimeout(90000, function () {
+        req.destroy(new Error("Gemini API request timed out after 90s."));
+      });
 
       req.on("error", function (err) {
         reject(err);
@@ -503,6 +516,7 @@
     cleanFillerWords: cleanFillerWords,
     cleanSinhalaFillerWords: cleanSinhalaFillerWords,
     chunkSegmentsByWordsPerGroup: chunkSegmentsByWordsPerGroup,
+    splitPlainTextToSegments: splitPlainTextToSegments,
     testConnection: testConnection,
     transcribeAudioFile: transcribeAudioFile
   };

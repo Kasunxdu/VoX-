@@ -265,6 +265,31 @@ html, body {
   text-overflow: ellipsis;
 }
 
+.fallback-card {
+  background: rgba(59, 130, 246, 0.08);
+  border: 1px solid rgba(96, 165, 250, 0.25);
+  border-radius: 12px;
+  padding: 8px 9px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.fallback-card.hidden {
+  display: none;
+}
+.fallback-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--lg-blue-light);
+}
+.btn.hidden {
+  display: none;
+}
+
 .field-inline {
   display: flex;
   align-items: center;

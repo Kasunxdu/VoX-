@@ -315,19 +315,30 @@
     var seqHeight = Math.max(240, Number(options.seqHeight) || 1080);
     var timingOffset = Number(settings.timingOffset) || 0;
 
-    var rootDir = getRenderSessionRoot();
-    if (!fs.existsSync(rootDir)) {
-      fs.mkdirSync(rootDir, { recursive: true });
+    var batchDir;
+    if (options.outputDir) {
+      batchDir = String(options.outputDir);
+      if (!fs.existsSync(batchDir)) {
+        fs.mkdirSync(batchDir, { recursive: true });
+      }
+    } else {
+      var rootDir = getRenderSessionRoot();
+      if (!fs.existsSync(rootDir)) {
+        fs.mkdirSync(rootDir, { recursive: true });
+      }
+      var batchName = "batch_" + Date.now();
+      batchDir = path.join(rootDir, batchName);
+      fs.mkdirSync(batchDir, { recursive: true });
+      pruneOldBatches(rootDir, batchName);
     }
-    var batchName = "batch_" + Date.now();
-    var batchDir = path.join(rootDir, batchName);
-    fs.mkdirSync(batchDir, { recursive: true });
-    pruneOldBatches(rootDir, batchName);
 
     var canvas = document.createElement("canvas");
     canvas.width = seqWidth;
     canvas.height = seqHeight;
     var ctx = canvas.getContext("2d");
+    if (!ctx) {
+      throw new Error("2D Canvas rendering context unavailable.");
+    }
 
     var isBoxHighlight = presetId === "box-highlight";
     var isTypewriter = presetId === "typewriter";

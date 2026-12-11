@@ -53,7 +53,41 @@
               </div>
               <div id="premiereTargetText" class="target-detail">Reading active timeline selection...</div>
             </div>
-            <button id="refreshPremiereBtn" type="button" class="btn btn-xs" title="Re-check Premiere Pro selection / In-Out range">Refresh</button>
+            <div style="display:flex;gap:4px;flex-shrink:0;">
+              <button id="toggleFallbackFileBtn" type="button" class="btn btn-xs" title="Select a local video/audio file directly (Premiere 2026 fallback)">Local File</button>
+              <button id="refreshPremiereBtn" type="button" class="btn btn-xs" title="Re-check Premiere Pro ExtendScript connection">Refresh</button>
+            </div>
+          </div>
+
+          <!-- Local File / Premiere 2026 Fallback Workflow Card -->
+          <div id="fallbackMediaCard" class="fallback-card hidden">
+            <div class="fallback-header">
+              <span>Local File Workflow (No ExtendScript Required)</span>
+              <button id="clearFallbackFileBtn" type="button" class="btn btn-xs hidden" title="Clear selected local file">Clear</button>
+            </div>
+            <div style="display:flex;align-items:center;gap:6px;">
+              <button id="pickFallbackFileBtn" type="button" class="btn btn-xs">Choose Video / Audio...</button>
+              <span id="fallbackFileLabel" class="target-detail" style="flex:1;">No file chosen (MP4, MOV, WAV, MP3...)</span>
+            </div>
+            <input id="fallbackFileInput" type="file" accept=".mp4,.mov,.mkv,.avi,.mxf,.webm,.wav,.mp3,.m4a,.aac,.flac,.ogg" style="display:none;" />
+            <div class="control-grid" style="grid-template-columns:repeat(3,1fr);gap:5px;">
+              <div class="field">
+                <div class="field-row"><span>Start (s)</span></div>
+                <input id="fallbackStartSec" type="number" min="0" step="0.5" value="0" />
+              </div>
+              <div class="field">
+                <div class="field-row"><span>Dur (0=Full)</span></div>
+                <input id="fallbackDurationSec" type="number" min="0" step="0.5" value="0" />
+              </div>
+              <div class="field">
+                <div class="field-row"><span>PNG Export</span></div>
+                <select id="fallbackResolutionSelect">
+                  <option value="1920x1080">1080p 16:9</option>
+                  <option value="1080x1920">1080x1920 9:16</option>
+                  <option value="3840x2160">4K 16:9</option>
+                </select>
+              </div>
+            </div>
           </div>
 
           <div class="field-inline">
@@ -287,6 +321,8 @@
           </div>
           <div id="transcriptList" class="transcript-list"></div>
           <div style="display:flex;flex-wrap:wrap;gap:5px;">
+            <button id="importCaptionsBtn" type="button" class="btn" title="Import an existing .SRT or .JSON file via disk">Import .SRT/.JSON</button>
+            <input id="importCaptionsInput" type="file" accept=".srt,.json" style="display:none;" />
             <button id="exportSrtBtn" type="button" class="btn">Export .SRT</button>
             <button id="exportJsonBtn" type="button" class="btn">Export .JSON</button>
             <button id="clearTimelineBtn" type="button" class="btn" title="Remove VoXSinhala animated caption clips from active sequence">Clear Track</button>

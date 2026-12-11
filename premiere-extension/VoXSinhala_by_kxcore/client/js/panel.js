@@ -119,8 +119,19 @@
     customPresets: [],
     lastPremiereCtx: null,
     localFontMap: {},
+    fallbackMediaPath: "",
+    fallbackStartSec: 0,
+    fallbackDurationSec: 0,
+    fallbackResolution: "1920x1080",
+    showFallbackCard: false,
     rawSegments: cloneSegmentList(DEFAULT_RAW_SAMPLES_BY_LANG.si),
     segments: []
+  };
+
+  var bridgeState = {
+    extendScriptUnavailable: false,
+    announcedFallback: false,
+    lastRawError: ""
   };
 
   var syncDebounceTimer = null;
@@ -242,137 +253,177 @@
     }
   }
 
-  function evalScriptRaw(script, cb) {
-    csInterface.evalScript(script, cb);
-  }
-
-  function loadHostScriptIntoExtendScript(hostJsxOsPath, callback) {
-    if (fs && hostJsxOsPath && !fs.existsSync(hostJsxOsPath)) {
-      callback("LOAD_ERR:Missing hostscript.jsx at " + hostJsxOsPath);
-      return;
+  function updateBridgeModeUi(showCard) {
+    if (typeof showCard === "boolean") {
+      state.showFallbackCard = showCard || Boolean(state.fallbackMediaPath);
     }
-
-    var hostJsxPosix = String(hostJsxOsPath || "").replace(/\\/g, "/");
-    var escapedHostJsx = escapeForExtendScriptString(hostJsxPosix);
-    var evalFileCmd =
-      'try { ' +
-      'var voxHostFile = new File("' + escapedHostJsx + '"); ' +
-      'if (!voxHostFile.exists) { "LOAD_ERR:File not found: " + voxHostFile.fsName; } ' +
-      'else { $.evalFile(voxHostFile); "OK"; } ' +
-      '} catch (voxLoadErr) { "LOAD_ERR:" + String(voxLoadErr); }';
-
-    console.warn("[VoXSinhala Bridge] Attempting $.evalFile(new File(...)) host load:", hostJsxPosix);
-
-    evalScriptRaw(evalFileCmd, function (fileLoadRes) {
-      if (fileLoadRes === "OK") {
-        callback("OK");
-        return;
+    var card = el("fallbackMediaCard");
+    if (card) {
+      card.classList.toggle("hidden", !(state.showFallbackCard || bridgeState.extendScriptUnavailable || Boolean(state.fallbackMediaPath)));
+    }
+    var applyBtn = el("applyTimelineBtn");
+    if (applyBtn) {
+      applyBtn.textContent = (bridgeState.extendScriptUnavailable || !window.__adobe_cep__)
+        ? "Export PNG + .SRT Package"
+        : "Rebuild Timeline Captions";
+    }
+    var clearBtn = el("clearFallbackFileBtn");
+    if (clearBtn) {
+      clearBtn.classList.toggle("hidden", !state.fallbackMediaPath);
+    }
+    var label = el("fallbackFileLabel");
+    if (label) {
+      if (state.fallbackMediaPath) {
+        var displayName = path ? path.basename(state.fallbackMediaPath) : state.fallbackMediaPath;
+        label.textContent = displayName;
+        label.title = state.fallbackMediaPath;
+      } else {
+        label.textContent = "No file chosen (MP4, MOV, WAV, MP3...)";
+        label.title = "";
       }
-
-      if (!fs || !hostJsxOsPath) {
-        callback(fileLoadRes);
-        return;
-      }
-
-      try {
-        var jsxSource = fs
-          .readFileSync(hostJsxOsPath, "utf8")
-          .replace(/^\uFEFF/, "")
-          .replace(/\r\n/g, "\n");
-        console.warn("[VoXSinhala Bridge] $.evalFile returned '" + formatRawExtendScriptPreview(fileLoadRes) + "'; attempting direct fs.readFileSync eval.");
-        evalScriptRaw(jsxSource + '\n;"OK";', function (directRes) {
-          if (directRes === "OK") {
-            callback("OK");
-          } else {
-            callback("evalFile=" + formatRawExtendScriptPreview(fileLoadRes) + " | direct=" + formatRawExtendScriptPreview(directRes));
-          }
-        });
-      } catch (fsErr) {
-        callback("evalFile=" + formatRawExtendScriptPreview(fileLoadRes) + " | fsErr=" + String(fsErr.message || fsErr));
-      }
-    });
+    }
   }
 
   /**
-   * Executes an ExtendScript expression and parses its JSON response.
-   * If Premiere Pro returns "EvalScript error." or "undefined" (e.g. ExtendScript warming up or hostscript.jsx not loaded),
-   * probes the ExtendScript engine ("1+1"), retries startup briefly if needed, reloads host/hostscript.jsx, and retries.
-   * Always surfaces the raw ExtendScript response in console and error strings if parsing fails.
+   * Single-shot ExtendScript call with circuit breaker.
+   * Stops hammering evalScript ("1+1" / $.evalFile / direct eval) when Premiere 2026 CEP
+   * returns "EvalScript error." so local transcription, editing, and exports work uninterrupted.
    */
-  function evalExtendScriptJson(callLabel, script, callback, attemptCount) {
-    var attempt = typeof attemptCount === "number" ? attemptCount : 0;
+  function evalExtendScriptJson(callLabel, script, callback, forceRetry) {
     if (!window.__adobe_cep__) {
       if (typeof callback === "function") {
-        callback({ ok: false, error: "Not running inside Adobe Premiere Pro CEP." }, "");
+        callback({ ok: false, bridgeUnavailable: true, error: "Not running inside Adobe Premiere Pro CEP." }, "");
       }
       return;
     }
 
-    evalScriptRaw(script, function (raw) {
+    if (bridgeState.extendScriptUnavailable && !forceRetry) {
+      if (typeof callback === "function") {
+        callback({
+          ok: false,
+          bridgeUnavailable: true,
+          rawResponse: bridgeState.lastRawError || "EvalScript error.",
+          error: "Premiere ExtendScript unavailable — using Local File / Export fallback."
+        }, "");
+      }
+      return;
+    }
+
+    csInterface.evalScript(script, function (raw) {
       var trimmed = typeof raw === "string" ? raw.trim() : "";
-      var needsReload =
+      var isEngineErr =
         trimmed === "EvalScript error." ||
         trimmed === "undefined" ||
         trimmed === "";
 
-      if (!needsReload) {
-        var parsedOk = parseExtendScriptJson(callLabel, raw);
-        if (typeof callback === "function") callback(parsedOk, raw);
+      if (isEngineErr) {
+        var preview = formatRawExtendScriptPreview(raw);
+        if (!bridgeState.extendScriptUnavailable) {
+          console.warn("[VoXSinhala Bridge] ExtendScript returned '" + preview + "' for " + callLabel + ". Switching to Local File / Export fallback mode.");
+        }
+        bridgeState.extendScriptUnavailable = true;
+        bridgeState.lastRawError = preview;
+        updateBridgeModeUi(true);
+        if (typeof callback === "function") {
+          callback({
+            ok: false,
+            bridgeUnavailable: true,
+            rawResponse: preview,
+            error: "Premiere ExtendScript unavailable (" + preview + "). Use Local File or Export below."
+          }, raw);
+        }
         return;
       }
 
-      evalScriptRaw("1+1", function (probeRes) {
-        if (String(probeRes).trim() !== "2") {
-          if (attempt < 2) {
-            console.warn("[VoXSinhala Bridge] ExtendScript engine not ready yet (1+1 -> " + formatRawExtendScriptPreview(probeRes) + "); retrying " + callLabel + "...");
-            setTimeout(function () {
-              evalExtendScriptJson(callLabel, script, callback, attempt + 1);
-            }, 350);
-            return;
-          }
-          console.error("[VoXSinhala Bridge] ExtendScript engine probe failed for " + callLabel + ". Probe:", probeRes, "| Raw:", raw);
-          var engineFail = {
-            ok: false,
-            parseError: true,
-            rawResponse: formatRawExtendScriptPreview(raw) + " | probe=" + formatRawExtendScriptPreview(probeRes),
-            error: "ExtendScript engine unavailable (" + callLabel + "). Raw: " + formatRawExtendScriptPreview(raw) + " [probe 1+1 -> " + formatRawExtendScriptPreview(probeRes) + "]"
-          };
-          if (typeof callback === "function") callback(engineFail, raw);
-          return;
-        }
-
-        var extRoot = "";
-        try {
-          extRoot = csInterface.getSystemPath(CSInterface.SystemPath.EXTENSION) || "";
-        } catch (eRoot) {}
-
-        var hostJsxOsPath = extRoot && path ? path.join(extRoot, "host", "hostscript.jsx") : "";
-        if (!hostJsxOsPath) {
-          var noRootParsed = parseExtendScriptJson(callLabel, raw);
-          if (typeof callback === "function") callback(noRootParsed, raw);
-          return;
-        }
-
-        loadHostScriptIntoExtendScript(hostJsxOsPath, function (loadRes) {
-          if (loadRes !== "OK") {
-            console.error("[VoXSinhala Bridge] hostscript.jsx reload failed. LoadRes:", loadRes, "| Original raw:", raw);
-            var failParsed = {
-              ok: false,
-              parseError: true,
-              rawResponse: formatRawExtendScriptPreview(raw) + " | reload=" + formatRawExtendScriptPreview(loadRes),
-              error: "ExtendScript host load failed (" + callLabel + "). Raw: " + formatRawExtendScriptPreview(raw) + " [" + formatRawExtendScriptPreview(loadRes) + "]"
-            };
-            if (typeof callback === "function") callback(failParsed, raw);
-            return;
-          }
-
-          evalScriptRaw(script, function (retryRaw) {
-            var retryParsed = parseExtendScriptJson(callLabel, retryRaw);
-            if (typeof callback === "function") callback(retryParsed, retryRaw);
-          });
-        });
-      });
+      bridgeState.extendScriptUnavailable = false;
+      bridgeState.announcedFallback = false;
+      bridgeState.lastRawError = "";
+      var parsed = parseExtendScriptJson(callLabel, raw);
+      if (typeof callback === "function") callback(parsed, raw);
     });
+  }
+
+  function getFallbackCanvasDimensions() {
+    var val = (el("fallbackResolutionSelect") && el("fallbackResolutionSelect").value) || state.fallbackResolution || "1920x1080";
+    var parts = String(val).split("x");
+    var w = parseInt(parts[0], 10) || 1920;
+    var h = parseInt(parts[1], 10) || 1080;
+    return { width: w, height: h };
+  }
+
+  function exportFallbackCaptionPackage() {
+    if (state.segments.length === 0) {
+      setStatus("Generate, import, or add caption lines first.", 0, true);
+      return;
+    }
+    if (!fs || !path || !os || !window.VoxCaptionRenderer) {
+      saveExportFile("VoXSinhala_captions.srt", "\uFEFF" + buildSrtContent(), "text/plain;charset=utf-8");
+      return;
+    }
+
+    var baseRoot = path.join(os.homedir(), "Documents", "VoXSinhala_Exports");
+    if (window.cep && window.cep.fs && typeof window.cep.fs.showOpenDialogEx === "function") {
+      try {
+        var dlg = window.cep.fs.showOpenDialogEx(false, true, "Select Folder to Export PNG Overlays + .SRT Package", baseRoot, []);
+        if (dlg && dlg.err === 0 && dlg.data && dlg.data.length > 0 && dlg.data[0]) {
+          baseRoot = dlg.data[0];
+        } else if (dlg && dlg.err === 0 && (!dlg.data || dlg.data.length === 0)) {
+          return;
+        }
+      } catch (e) {}
+    }
+
+    try {
+      var dims = getFallbackCanvasDimensions();
+      var stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
+      var exportDir = path.join(baseRoot, "VoXSinhala_Package_" + stamp);
+      fs.mkdirSync(exportDir, { recursive: true });
+
+      setStatus("Rendering PNG caption overlays + .SRT package...", 75, false);
+      var renderRes = window.VoxCaptionRenderer.renderTimelineCaptionClips({
+        segments: state.segments,
+        settings: state.settings,
+        language: state.language,
+        presetId: state.selectedPresetId,
+        cleanFillers: state.cleanFillers,
+        seqWidth: dims.width,
+        seqHeight: dims.height,
+        outputDir: exportDir
+      });
+
+      var srtPath = path.join(exportDir, "VoXSinhala_captions.srt");
+      var jsonPath = path.join(exportDir, "VoXSinhala_captions.json");
+      var readmePath = path.join(exportDir, "README_PREMIERE_IMPORT.txt");
+
+      fs.writeFileSync(srtPath, "\uFEFF" + buildSrtContent(), "utf8");
+      fs.writeFileSync(
+        jsonPath,
+        JSON.stringify({
+          language: state.language,
+          preset: state.selectedPresetId,
+          settings: state.settings,
+          resolution: dims,
+          segments: state.segments,
+          clips: renderRes.clips
+        }, null, 2),
+        "utf8"
+      );
+      fs.writeFileSync(
+        readmePath,
+        "VoXSinhala Export Package (" + dims.width + "x" + dims.height + ")\r\n" +
+        "1. Drag VoXSinhala_captions.srt onto a Premiere Pro sequence to create a native Caption track.\r\n" +
+        "2. Or drag the numbered VOXCAP_*.png overlays (rendered with your exact font, glow, shadow, and word highlights) onto V2.\r\n",
+        "utf8"
+      );
+
+      setStatus(
+        "Exported .SRT + " + renderRes.clips.length + " PNG overlays (" + dims.width + "x" + dims.height + ") to: " + exportDir,
+        100,
+        false
+      );
+    } catch (err) {
+      setStatus("Fallback export failed: " + err.message, 0, true);
+    }
   }
 
   function attachOptionalSrtTrack(callback) {
@@ -402,8 +453,8 @@
 
   /**
    * Renders sequence-matched transparent PNG caption overlays (including word-level states)
-   * and pushes them + native Motion/Opacity keyframes onto a dedicated Premiere Video Track
-   * so edits appear immediately in the Program Monitor with zero duplicate clips.
+   * and pushes them + native Motion/Opacity keyframes onto a dedicated Premiere Video Track,
+   * or exports a clean PNG + .SRT package when Premiere 2026 ExtendScript is unavailable.
    */
   function syncAnimatedCaptionsToPremiere(isManualRebuild) {
     if (state.segments.length === 0) {
@@ -413,14 +464,9 @@
       return;
     }
 
-    if (!window.__adobe_cep__) {
+    if (!window.__adobe_cep__ || bridgeState.extendScriptUnavailable) {
       if (isManualRebuild) {
-        setStatus(
-          "Prepared " + state.segments.length + " strict " + state.settings.wordsPerGroup +
-          "-word caption chunk(s). Open inside Premiere Pro to sync V-Track & Program Monitor.",
-          100,
-          false
-        );
+        exportFallbackCaptionPackage();
       }
       return;
     }
@@ -443,6 +489,13 @@
     evalExtendScriptJson("voxGetSequenceDisplayInfo", "voxGetSequenceDisplayInfo()", function (info) {
       if (!info || !info.ok) {
         isSyncingTimeline = false;
+        if (info && info.bridgeUnavailable) {
+          inspectPremiereTarget(false, false);
+          if (isManualRebuild) {
+            exportFallbackCaptionPackage();
+          }
+          return;
+        }
         if (isManualRebuild || (info && info.parseError)) {
           setStatus((info && info.error) || "Open an active sequence in Premiere Pro first.", 0, true);
         }
@@ -484,6 +537,9 @@
                 } else {
                   setStatus(doneMsg, 100, false);
                 }
+              } else if (res && res.bridgeUnavailable) {
+                inspectPremiereTarget(false, false);
+                if (isManualRebuild) exportFallbackCaptionPackage();
               } else {
                 setStatus((res && res.error) || "Could not sync animated captions to timeline.", 0, true);
               }
@@ -509,7 +565,7 @@
 
   function scheduleLiveTimelineSync(delayMs) {
     if (!state.liveTimelineSync || !state.hasTimelineCaptions) return;
-    if (!window.__adobe_cep__ || state.segments.length === 0) return;
+    if (!window.__adobe_cep__ || bridgeState.extendScriptUnavailable || state.segments.length === 0) return;
 
     if (syncDebounceTimer) {
       clearTimeout(syncDebounceTimer);
@@ -525,9 +581,9 @@
       clearTimeout(syncDebounceTimer);
       syncDebounceTimer = null;
     }
-    if (!window.__adobe_cep__) {
+    if (!window.__adobe_cep__ || bridgeState.extendScriptUnavailable) {
       state.hasTimelineCaptions = false;
-      setStatus("Caption track state reset (open in Premiere Pro to clear timeline clips).", 0, false);
+      setStatus("Caption track state reset (Local File / Export mode active).", 0, false);
       return;
     }
     evalExtendScriptJson("voxClearAnimatedCaptions", "voxClearAnimatedCaptions()", function (res) {
@@ -648,11 +704,35 @@
     scheduleLiveTimelineSync(80);
   }
 
+  function renderFallbackTargetBanner(announceOnce) {
+    var bar = el("premiereTargetBar");
+    var dot = el("premiereHostDot");
+    var label = el("premiereHostLabel");
+    var detail = el("premiereTargetText");
+    if (!bar || !dot || !label || !detail) return;
+
+    bar.className = state.fallbackMediaPath ? "premiere-target-bar ok" : "premiere-target-bar warn";
+    dot.className = state.fallbackMediaPath ? "host-dot online" : "host-dot warn";
+    label.textContent = state.fallbackMediaPath
+      ? "Local File Ready (Fallback Mode)"
+      : "Fallback Mode (Premiere 2026 CEP)";
+    detail.textContent = state.fallbackMediaPath
+      ? ("File: " + (path ? path.basename(state.fallbackMediaPath) : state.fallbackMediaPath) + " — ready to transcribe & export.")
+      : "ExtendScript bridge unavailable — choose a local video/audio file below or import .SRT/.JSON.";
+    detail.title = state.fallbackMediaPath || detail.textContent;
+    updateBridgeModeUi(true);
+
+    if (announceOnce && !bridgeState.announcedFallback) {
+      bridgeState.announcedFallback = true;
+      setStatus("Premiere ExtendScript unavailable — Local File & .SRT/.JSON/PNG Export workflow enabled.", 0, false);
+    }
+  }
+
   /**
-   * Queries Premiere Pro ExtendScript immediately for the active source mode:
-   * Selected Clips / Selected Sequence / In-Out Range.
+   * Queries Premiere Pro ExtendScript for the active source mode when available,
+   * or switches cleanly into non-spamming Local File / Export fallback mode.
    */
-  function inspectPremiereTarget(announceInStatus) {
+  function inspectPremiereTarget(announceInStatus, forceRetry) {
     var bar = el("premiereTargetBar");
     var dot = el("premiereHostDot");
     var label = el("premiereHostLabel");
@@ -662,8 +742,17 @@
     if (!window.__adobe_cep__) {
       bar.className = "premiere-target-bar warn";
       dot.className = "host-dot warn";
-      label.textContent = "Outside Premiere Pro CEP";
-      detail.textContent = "Open inside Adobe Premiere Pro (Window > Extensions > VoXසිංහල) to read live timeline.";
+      label.textContent = "Local Standalone / Preview Mode";
+      detail.textContent = "Choose a local file or import .SRT/.JSON to transcribe, edit, and export.";
+      updateBridgeModeUi(true);
+      return;
+    }
+
+    if (forceRetry) {
+      bridgeState.extendScriptUnavailable = false;
+      bridgeState.announcedFallback = false;
+    } else if (bridgeState.extendScriptUnavailable) {
+      renderFallbackTargetBanner(false);
       return;
     }
 
@@ -673,10 +762,15 @@
       function (ctx) {
         state.lastPremiereCtx = ctx;
 
+        if (ctx && ctx.bridgeUnavailable) {
+          renderFallbackTargetBanner(true);
+          return;
+        }
+
         if (!ctx || ctx.parseError) {
           bar.className = "premiere-target-bar warn";
           dot.className = "host-dot offline";
-          label.textContent = "Premiere Bridge Error";
+          label.textContent = "Premiere Bridge Warning";
           detail.textContent = (ctx && ctx.error) || "Could not parse ExtendScript response.";
           detail.title = detail.textContent;
           if (announceInStatus) {
@@ -717,11 +811,13 @@
             " (" + ctx.durationSeconds.toFixed(1) + "s · " + ioCount + " clip(s))";
         }
         detail.title = detail.textContent;
+        updateBridgeModeUi(false);
 
         if (announceInStatus) {
           setStatus("Target synced: " + detail.textContent, 0, false);
         }
-      }
+      },
+      Boolean(forceRetry)
     );
   }
 
@@ -1116,6 +1212,231 @@
     });
   }
 
+  function setFallbackMediaPath(rawPath) {
+    var norm = window.VoxAudioExtractor && typeof window.VoxAudioExtractor.normalizeFsPath === "function"
+      ? window.VoxAudioExtractor.normalizeFsPath(rawPath)
+      : String(rawPath || "").trim();
+    state.fallbackMediaPath = norm;
+    updateBridgeModeUi(true);
+    if (bridgeState.extendScriptUnavailable || !window.__adobe_cep__) {
+      renderFallbackTargetBanner(false);
+    }
+    if (norm) {
+      setStatus("Selected local media file: " + (path ? path.basename(norm) : norm), 0, false);
+    }
+  }
+
+  function pickFallbackMediaFile(afterPickCallback) {
+    if (window.cep && window.cep.fs && typeof window.cep.fs.showOpenDialogEx === "function") {
+      try {
+        var dlg = window.cep.fs.showOpenDialogEx(
+          false,
+          false,
+          "Select Video or Audio File to Transcribe",
+          "",
+          ["mp4", "mov", "mkv", "avi", "mxf", "webm", "wav", "mp3", "m4a", "aac", "flac", "ogg"]
+        );
+        if (dlg && dlg.err === 0 && dlg.data && dlg.data.length > 0 && dlg.data[0]) {
+          setFallbackMediaPath(dlg.data[0]);
+          if (typeof afterPickCallback === "function") afterPickCallback(state.fallbackMediaPath);
+          return true;
+        }
+        return false;
+      } catch (e) {}
+    }
+    if (el("fallbackFileInput")) {
+      el("fallbackFileInput").dataset.pendingTranscribe = afterPickCallback ? "1" : "";
+      el("fallbackFileInput").click();
+      return true;
+    }
+    return false;
+  }
+
+  function parseSrtTimeToSeconds(tc) {
+    var m = String(tc || "").trim().match(/^(\d{1,3}):(\d{2}):(\d{2})[,.](\d{1,3})$/);
+    if (!m) return NaN;
+    var hh = parseInt(m[1], 10) || 0;
+    var mm = parseInt(m[2], 10) || 0;
+    var ss = parseInt(m[3], 10) || 0;
+    var msStr = (m[4] + "00").slice(0, 3);
+    var ms = parseInt(msStr, 10) || 0;
+    return hh * 3600 + mm * 60 + ss + ms / 1000;
+  }
+
+  function parseSrtContent(rawText) {
+    var normalized = String(rawText || "").replace(/^\uFEFF/, "").replace(/\r\n/g, "\n").replace(/\r/g, "\n").trim();
+    if (!normalized) return [];
+    var blocks = normalized.split(/\n{2,}/);
+    var out = [];
+    blocks.forEach(function (blk, idx) {
+      var lines = blk.split("\n").map(function (l) { return l.trim(); }).filter(Boolean);
+      if (lines.length < 2) return;
+      var timeIdx = lines[0].indexOf("-->") !== -1 ? 0 : (lines[1].indexOf("-->") !== -1 ? 1 : -1);
+      if (timeIdx === -1) return;
+      var parts = lines[timeIdx].split("-->");
+      var sSec = parseSrtTimeToSeconds(parts[0]);
+      var eSec = parseSrtTimeToSeconds(parts[1]);
+      var text = lines.slice(timeIdx + 1).join(" ").replace(/<[^>]+>/g, "").trim();
+      if (!isNaN(sSec) && !isNaN(eSec) && text) {
+        out.push({
+          id: "raw-" + (idx + 1),
+          start: Number(Math.max(0, sSec).toFixed(2)),
+          end: Number(Math.max(sSec + 0.25, eSec).toFixed(2)),
+          speaker: "",
+          text: text,
+          words: []
+        });
+      }
+    });
+    return out;
+  }
+
+  function importCaptionsFromContent(fileName, contentStr) {
+    var lower = String(fileName || "").toLowerCase();
+    var importedRaw = [];
+    try {
+      if (lower.slice(-5) === ".json" || contentStr.trim().charAt(0) === "{") {
+        var parsed = JSON.parse(contentStr.replace(/^\uFEFF/, ""));
+        if (parsed && parsed.settings && typeof parsed.settings === "object") {
+          state.settings = Object.assign({}, state.settings, parsed.settings);
+          syncControlsFromState();
+        }
+        if (parsed && parsed.language && LANG_META[parsed.language]) {
+          switchLanguage(parsed.language);
+        }
+        var srcList = Array.isArray(parsed && parsed.segments) ? parsed.segments : (Array.isArray(parsed) ? parsed : []);
+        importedRaw = cloneSegmentList(srcList);
+      } else {
+        importedRaw = parseSrtContent(contentStr);
+      }
+    } catch (err) {
+      setStatus("Could not parse caption file: " + err.message, 0, true);
+      return;
+    }
+
+    if (importedRaw.length === 0) {
+      setStatus("No valid caption lines found in " + fileName + ".", 0, true);
+      return;
+    }
+
+    state.rawSegments = importedRaw;
+    state.hasTranscribed = true;
+    rechunkSegments();
+    renderTranscriptList();
+    setStatus("Imported " + state.segments.length + " caption chunk(s) from " + fileName + ".", 100, false);
+    if (state.hasTimelineCaptions && !bridgeState.extendScriptUnavailable) {
+      scheduleLiveTimelineSync(80);
+    }
+  }
+
+  function pickImportCaptionsFile() {
+    if (window.cep && window.cep.fs && typeof window.cep.fs.showOpenDialogEx === "function" && fs) {
+      try {
+        var dlg = window.cep.fs.showOpenDialogEx(false, false, "Import .SRT or .JSON Captions", "", ["srt", "json"]);
+        if (dlg && dlg.err === 0 && dlg.data && dlg.data.length > 0 && dlg.data[0]) {
+          var content = fs.readFileSync(dlg.data[0], "utf8");
+          importCaptionsFromContent(path ? path.basename(dlg.data[0]) : dlg.data[0], content);
+          return;
+        }
+        return;
+      } catch (e) {}
+    }
+    if (el("importCaptionsInput")) {
+      el("importCaptionsInput").click();
+    }
+  }
+
+  async function processAudioExtractionQueue(queue, cfg, langName) {
+    var cleanupQueue = [];
+    try {
+      var selectedModel = el("modelSelect") ? el("modelSelect").value : (cfg.model || window.VoxGeminiService.DEFAULT_MODEL);
+      var allRawSegments = [];
+
+      for (var i = 0; i < queue.length; i++) {
+        if (activeAbortController && activeAbortController.signal.aborted) {
+          throw new Error("Transcription cancelled by user.");
+        }
+        var item = queue[i];
+        var stepBase = 15 + Math.round((i / queue.length) * 65);
+
+        setStatus("Extracting 16kHz mono audio (" + (i + 1) + "/" + queue.length + "): " + item.label + "...", stepBase, false);
+        var extractorResult = await window.VoxAudioExtractor.extractAudioOnly({
+          mediaPath: item.mediaPath,
+          startSec: item.startSec,
+          durationSec: item.durationSec,
+          extensionRoot: csInterface.getSystemPath(CSInterface.SystemPath.EXTENSION),
+          signal: activeAbortController ? activeAbortController.signal : null
+        });
+        cleanupQueue.push(extractorResult.cleanup);
+
+        setStatus("Transcribing " + langName + " speech (" + (i + 1) + "/" + queue.length + ")...", stepBase + 15, false);
+        var segs = await window.VoxGeminiService.transcribeAudioFile({
+          audioFilePath: extractorResult.audioFilePath,
+          mimeType: extractorResult.mimeType,
+          apiKey: cfg.geminiApiKey,
+          model: selectedModel,
+          language: state.language,
+          wordsPerGroup: state.settings.wordsPerGroup,
+          cleanFillers: state.cleanFillers,
+          clipDurationSec: item.durationSec > 0 ? item.durationSec : undefined,
+          signal: activeAbortController ? activeAbortController.signal : null
+        });
+
+        var rawBatch = Array.isArray(segs.rawSegments) && segs.rawSegments.length > 0
+          ? segs.rawSegments
+          : segs;
+        allRawSegments = allRawSegments.concat(offsetSegmentList(rawBatch, item.timelineOffsetSec));
+      }
+
+      allRawSegments.sort(function (a, b) { return a.start - b.start; });
+      state.rawSegments = allRawSegments;
+      state.hasTranscribed = true;
+      rechunkSegments();
+      renderTranscriptList();
+
+      if (window.__adobe_cep__ && !bridgeState.extendScriptUnavailable && !state.fallbackMediaPath) {
+        state.hasTimelineCaptions = true;
+        setStatus(
+          "Transcribed " + state.segments.length + " " + langName + " chunks (" +
+          state.settings.wordsPerGroup + "w/group). Syncing to Premiere Pro timeline...",
+          88,
+          false
+        );
+        syncAnimatedCaptionsToPremiere(true);
+      } else {
+        setStatus(
+          "Transcribed " + state.segments.length + " " + langName + " chunks (" +
+          state.settings.wordsPerGroup + "w/group). Ready to edit, Export .SRT/.JSON, or Export PNG + .SRT Package.",
+          100,
+          false
+        );
+      }
+    } catch (err) {
+      var isCancel = activeAbortController && activeAbortController.signal.aborted;
+      setStatus(err.message || "Transcription failed.", 0, !isCancel);
+    } finally {
+      cleanupQueue.forEach(function (fn) {
+        try { if (typeof fn === "function") fn(); } catch (e) {}
+      });
+      el("generateBtn").disabled = false;
+      el("generateBtn").textContent = (LANG_META[state.language] && LANG_META[state.language].generateBtn) || "Generate Captions";
+      el("cancelBtn").disabled = true;
+      activeAbortController = null;
+    }
+  }
+
+  function buildFallbackMediaQueue() {
+    var start = Math.max(0, Number(state.fallbackStartSec) || 0);
+    var dur = Math.max(0, Number(state.fallbackDurationSec) || 0);
+    return [{
+      label: path ? path.basename(state.fallbackMediaPath) : state.fallbackMediaPath,
+      mediaPath: state.fallbackMediaPath,
+      startSec: start,
+      durationSec: dur > 0 ? dur : 0,
+      timelineOffsetSec: start
+    }];
+  }
+
   async function runTranscription() {
     var cfg = window.VoxGeminiService.loadConfig();
     if (!cfg.geminiApiKey) {
@@ -1125,6 +1446,25 @@
     }
 
     var langName = (LANG_META[state.language] && LANG_META[state.language].label) || "Sinhala";
+
+    // Local File / Fallback Mode when user selected a file OR Premiere 2026 ExtendScript is unavailable
+    if (state.fallbackMediaPath || bridgeState.extendScriptUnavailable || !window.__adobe_cep__) {
+      if (!state.fallbackMediaPath) {
+        updateBridgeModeUi(true);
+        setStatus("ExtendScript unavailable — choose a local video/audio file to transcribe.", 0, false);
+        pickFallbackMediaFile(function (chosen) {
+          if (chosen) runTranscription();
+        });
+        return;
+      }
+
+      activeAbortController = new AbortController();
+      el("cancelBtn").disabled = false;
+      el("generateBtn").disabled = true;
+      await processAudioExtractionQueue(buildFallbackMediaQueue(), cfg, langName);
+      return;
+    }
+
     activeAbortController = new AbortController();
     el("cancelBtn").disabled = false;
     el("generateBtn").disabled = true;
@@ -1134,86 +1474,39 @@
       "voxGetSequenceContext",
       'voxGetSequenceContext("' + escapeForExtendScriptString(state.sourceMode) + '")',
       async function (ctx) {
-        var cleanupQueue = [];
-        try {
-          if (!ctx || !ctx.ok) {
-            throw new Error((ctx && ctx.error) || "Failed to read Premiere Pro timeline.");
-          }
+        if (ctx && ctx.bridgeUnavailable) {
+          el("generateBtn").disabled = false;
+          el("generateBtn").textContent = (LANG_META[state.language] && LANG_META[state.language].generateBtn) || "Generate Captions";
+          el("cancelBtn").disabled = true;
+          activeAbortController = null;
+          renderFallbackTargetBanner(true);
+          setStatus("ExtendScript unavailable — choose a local video/audio file below and click Generate again.", 0, false);
+          return;
+        }
+
+        if (!ctx || !ctx.ok) {
+          el("generateBtn").disabled = false;
+          el("generateBtn").textContent = (LANG_META[state.language] && LANG_META[state.language].generateBtn) || "Generate Captions";
+          el("cancelBtn").disabled = true;
+          activeAbortController = null;
+          setStatus((ctx && ctx.error) || "Failed to read Premiere Pro timeline.", 0, true);
+          return;
+        }
 
         inspectPremiereTarget(false);
         var queue = buildExtractionQueue(ctx);
         if (queue.length === 0) {
-          throw new Error("No extractable audio clips found in the selected source.");
+          el("generateBtn").disabled = false;
+          el("generateBtn").textContent = (LANG_META[state.language] && LANG_META[state.language].generateBtn) || "Generate Captions";
+          el("cancelBtn").disabled = true;
+          activeAbortController = null;
+          setStatus("No extractable audio clips found in the selected source.", 0, true);
+          return;
         }
 
-        var selectedModel = el("modelSelect") ? el("modelSelect").value : (cfg.model || window.VoxGeminiService.DEFAULT_MODEL);
-        var allRawSegments = [];
-
-        for (var i = 0; i < queue.length; i++) {
-          if (activeAbortController.signal.aborted) {
-            throw new Error("Transcription cancelled by user.");
-          }
-          var item = queue[i];
-          var stepBase = 15 + Math.round((i / queue.length) * 65);
-
-          setStatus("Extracting 16kHz mono audio (" + (i + 1) + "/" + queue.length + "): " + item.label + "...", stepBase, false);
-          var extractorResult = await window.VoxAudioExtractor.extractAudioOnly({
-            mediaPath: item.mediaPath,
-            startSec: item.startSec,
-            durationSec: item.durationSec,
-            extensionRoot: csInterface.getSystemPath(CSInterface.SystemPath.EXTENSION),
-            signal: activeAbortController.signal
-          });
-          cleanupQueue.push(extractorResult.cleanup);
-
-          setStatus("Transcribing " + langName + " speech (" + (i + 1) + "/" + queue.length + ")...", stepBase + 15, false);
-          var segs = await window.VoxGeminiService.transcribeAudioFile({
-            audioFilePath: extractorResult.audioFilePath,
-            mimeType: extractorResult.mimeType,
-            apiKey: cfg.geminiApiKey,
-            model: selectedModel,
-            language: state.language,
-            wordsPerGroup: state.settings.wordsPerGroup,
-            cleanFillers: state.cleanFillers,
-            clipDurationSec: item.durationSec,
-            signal: activeAbortController.signal
-          });
-
-          var rawBatch = Array.isArray(segs.rawSegments) && segs.rawSegments.length > 0
-            ? segs.rawSegments
-            : segs;
-          allRawSegments = allRawSegments.concat(offsetSegmentList(rawBatch, item.timelineOffsetSec));
-        }
-
-        allRawSegments.sort(function (a, b) { return a.start - b.start; });
-        state.rawSegments = allRawSegments;
-        state.hasTranscribed = true;
-        state.hasTimelineCaptions = true;
-        rechunkSegments();
-        renderTranscriptList();
-
-        setStatus(
-          "Transcribed " + state.segments.length + " " + langName + " chunks (" +
-          state.settings.wordsPerGroup + "w/group). Syncing to Premiere Pro timeline...",
-          88,
-          false
-        );
-
-        // Immediately place animated captions onto dedicated Premiere Video Track & Program Monitor
-        syncAnimatedCaptionsToPremiere(true);
-      } catch (err) {
-        var isCancel = activeAbortController && activeAbortController.signal.aborted;
-        setStatus(err.message || "Transcription failed.", 0, !isCancel);
-      } finally {
-        cleanupQueue.forEach(function (fn) {
-          try { if (typeof fn === "function") fn(); } catch (e) {}
-        });
-        el("generateBtn").disabled = false;
-        el("generateBtn").textContent = (LANG_META[state.language] && LANG_META[state.language].generateBtn) || "Generate Captions";
-        el("cancelBtn").disabled = true;
-        activeAbortController = null;
+        await processAudioExtractionQueue(queue, cfg, langName);
       }
-    });
+    );
   }
 
   function saveExportFile(defaultFilename, contentStr, mimeType) {
@@ -1329,7 +1622,52 @@
     el("sourceSelectedBtn").addEventListener("click", function () { switchSourceMode("selected_clips"); });
     el("sourceSequenceBtn").addEventListener("click", function () { switchSourceMode("selected_sequence"); });
     el("sourceInOutBtn").addEventListener("click", function () { switchSourceMode("in_out_range"); });
-    el("refreshPremiereBtn").addEventListener("click", function () { inspectPremiereTarget(true); });
+    el("refreshPremiereBtn").addEventListener("click", function () { inspectPremiereTarget(true, true); });
+
+    if (el("toggleFallbackFileBtn")) {
+      el("toggleFallbackFileBtn").addEventListener("click", function () {
+        state.showFallbackCard = !state.showFallbackCard;
+        updateBridgeModeUi();
+      });
+    }
+    if (el("pickFallbackFileBtn")) {
+      el("pickFallbackFileBtn").addEventListener("click", function () { pickFallbackMediaFile(); });
+    }
+    if (el("clearFallbackFileBtn")) {
+      el("clearFallbackFileBtn").addEventListener("click", function () {
+        setFallbackMediaPath("");
+        setStatus("Cleared local fallback file.", 0, false);
+      });
+    }
+    if (el("fallbackFileInput")) {
+      el("fallbackFileInput").addEventListener("change", function (e) {
+        var file = e.target.files && e.target.files[0];
+        if (!file) return;
+        var chosenPath = file.path || file.name;
+        setFallbackMediaPath(chosenPath);
+        var pending = e.target.dataset.pendingTranscribe === "1";
+        e.target.dataset.pendingTranscribe = "";
+        e.target.value = "";
+        if (pending && state.fallbackMediaPath) {
+          runTranscription();
+        }
+      });
+    }
+    if (el("fallbackStartSec")) {
+      el("fallbackStartSec").addEventListener("change", function (e) {
+        state.fallbackStartSec = Math.max(0, parseFloat(e.target.value) || 0);
+      });
+    }
+    if (el("fallbackDurationSec")) {
+      el("fallbackDurationSec").addEventListener("change", function (e) {
+        state.fallbackDurationSec = Math.max(0, parseFloat(e.target.value) || 0);
+      });
+    }
+    if (el("fallbackResolutionSelect")) {
+      el("fallbackResolutionSelect").addEventListener("change", function (e) {
+        state.fallbackResolution = e.target.value || "1920x1080";
+      });
+    }
 
     if (el("scanFontsBtn")) {
       el("scanFontsBtn").addEventListener("click", function () { populateLocalPcFonts(true); });
@@ -1458,6 +1796,30 @@
       scheduleLiveTimelineSync(120);
     });
 
+    if (el("importCaptionsBtn")) {
+      el("importCaptionsBtn").addEventListener("click", pickImportCaptionsFile);
+    }
+    if (el("importCaptionsInput")) {
+      el("importCaptionsInput").addEventListener("change", function (e) {
+        var file = e.target.files && e.target.files[0];
+        if (!file) return;
+        if (file.path && fs) {
+          try {
+            importCaptionsFromContent(file.name, fs.readFileSync(file.path, "utf8"));
+          } catch (err) {
+            setStatus("Failed to read file: " + err.message, 0, true);
+          }
+        } else {
+          var reader = new FileReader();
+          reader.onload = function () {
+            importCaptionsFromContent(file.name, String(reader.result || ""));
+          };
+          reader.readAsText(file, "utf8");
+        }
+        e.target.value = "";
+      });
+    }
+
     el("exportSrtBtn").addEventListener("click", function () {
       saveExportFile("VoXSinhala_captions.srt", "\uFEFF" + buildSrtContent(), "text/plain;charset=utf-8");
     });
@@ -1472,7 +1834,9 @@
     }
 
     el("applyTimelineBtn").addEventListener("click", function () {
-      state.hasTimelineCaptions = true;
+      if (!bridgeState.extendScriptUnavailable && window.__adobe_cep__) {
+        state.hasTimelineCaptions = true;
+      }
       syncAnimatedCaptionsToPremiere(true);
     });
 
@@ -1532,14 +1896,16 @@
     bindControl("alignmentSelect", "alignment", String);
     bindControl("maxLinesSelect", "maxLines", Number);
 
-    // Sync Premiere Pro target state automatically on startup, focus, and CEP sequence events
-    inspectPremiereTarget(false);
-    window.addEventListener("focus", function () { inspectPremiereTarget(false); });
+    // Check Premiere Pro ExtendScript once at startup (auto-switches cleanly to Fallback Mode if unavailable)
+    inspectPremiereTarget(false, false);
+    window.addEventListener("focus", function () {
+      if (!bridgeState.extendScriptUnavailable) inspectPremiereTarget(false, false);
+    });
     csInterface.addEventListener("com.adobe.csxs.events.SequenceSelectionChanged", function () {
-      inspectPremiereTarget(false);
+      if (!bridgeState.extendScriptUnavailable) inspectPremiereTarget(false, false);
     });
     csInterface.addEventListener("com.adobe.csxs.events.SequenceChanged", function () {
-      inspectPremiereTarget(false);
+      if (!bridgeState.extendScriptUnavailable) inspectPremiereTarget(false, false);
     });
   }
 

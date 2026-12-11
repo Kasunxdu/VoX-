@@ -202,7 +202,9 @@
 
       var mediaPath = normalizeFsPath(options.mediaPath);
       var startSec = Math.max(0, Number(options.startSec) || 0);
-      var durationSec = Math.max(0.5, Number(options.durationSec) || 10);
+      var rawDuration = options.durationSec;
+      var hasExplicitDuration = rawDuration !== null && typeof rawDuration !== "undefined" && Number(rawDuration) > 0;
+      var durationSec = hasExplicitDuration ? Math.max(0.25, Number(rawDuration)) : 0;
       var extensionRoot = options.extensionRoot || "";
       var signal = options.signal;
 
@@ -220,10 +222,14 @@
 
       // -vn: disable video stream completely (0% GPU decode/render load)
       // -ac 1: mono channel; -ar 16000: 16kHz speech rate; -b:a 24k: fast small upload
-      var args = [
-        "-y",
-        "-ss", String(startSec.toFixed(3)),
-        "-t", String(durationSec.toFixed(3)),
+      var args = ["-y"];
+      if (startSec > 0) {
+        args.push("-ss", String(startSec.toFixed(3)));
+      }
+      if (hasExplicitDuration) {
+        args.push("-t", String(durationSec.toFixed(3)));
+      }
+      args.push(
         "-i", mediaPath,
         "-vn",
         "-ac", "1",
@@ -231,7 +237,7 @@
         "-b:a", "24k",
         "-f", "mp3",
         outFile
-      ];
+      );
 
       var settled = false;
       var activeProc = null;
@@ -277,7 +283,13 @@
           if (settled) return;
           settled = true;
           if (signal) signal.removeEventListener("abort", abortHandler);
-          if (code === 0 && fs.existsSync(outFile)) {
+          var hasAudioBytes = false;
+          try {
+            hasAudioBytes = fs.existsSync(outFile) && fs.statSync(outFile).size > 0;
+          } catch (eStat) {
+            hasAudioBytes = false;
+          }
+          if (code === 0 && hasAudioBytes) {
             resolve({
               audioFilePath: outFile,
               mimeType: "audio/mp3",
@@ -287,8 +299,10 @@
                 } catch (e) {}
               }
             });
+          } else if (code === 0 && !hasAudioBytes) {
+            reject(new Error("FFmpeg produced an empty audio file — verify the clip/file has an audio stream."));
           } else {
-            reject(new Error("FFmpeg audio extraction failed (exit " + code + "): " + stderrLog.slice(-240)));
+            reject(new Error("FFmpeg audio extraction failed (exit " + code + "): " + stderrLog.slice(-260)));
           }
         });
       }

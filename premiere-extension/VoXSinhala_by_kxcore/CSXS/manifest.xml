@@ -2,7 +2,7 @@
 <ExtensionManifest Version="11.0"
                    ExtensionBundleId="com.kxcore.voxsinhala"
                    ExtensionBundleVersion="1.0.0"
-                   ExtensionBundleName="VoXසිංහල by kxcore"
+                   ExtensionBundleName="VoXSinhala by kxcore"
                    xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
   <ExtensionList>
     <Extension Id="com.kxcore.voxsinhala.panel" Version="1.0.0" />
