@@ -223,12 +223,23 @@ html, body {
 }
 .premiere-target-bar.warn {
   border-color: rgba(250, 204, 21, 0.30);
+  align-items: flex-start;
 }
 .target-info {
+  flex: 1;
   min-width: 0;
   display: flex;
   flex-direction: column;
   gap: 2px;
+}
+.target-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+.hidden {
+  display: none !important;
 }
 .target-top {
   display: flex;
@@ -263,6 +274,13 @@ html, body {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+.premiere-target-bar.warn .target-detail {
+  white-space: normal;
+  overflow: visible;
+  text-overflow: clip;
+  line-height: 1.35;
+  word-break: break-word;
 }
 
 .field-inline {

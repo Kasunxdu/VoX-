@@ -126,7 +126,8 @@
   var bridgeState = {
     selfHealAttempted: false,
     startupRetryScheduled: false,
-    lastDiagnostic: ""
+    lastDiagnostic: "",
+    fullReport: ""
   };
 
   var syncDebounceTimer = null;
@@ -258,22 +259,184 @@
     return "PPRO";
   }
 
+  function normalizeLocalPath(rawPath) {
+    if (!rawPath) return "";
+    if (window.VoxAudioExtractor && typeof window.VoxAudioExtractor.normalizeFsPath === "function") {
+      return window.VoxAudioExtractor.normalizeFsPath(rawPath);
+    }
+    return String(rawPath).replace(/^file:\/\/\//i, "").replace(/%20/g, " ");
+  }
+
   function resolveHostScriptFilePath() {
-    var extRoot = csInterface.getSystemPath(CSInterface.SystemPath.EXTENSION);
-    if (!extRoot && window.VoxAudioExtractor && typeof window.VoxAudioExtractor.normalizeFsPath === "function") {
-      if (window.location && window.location.href && /^file:/i.test(window.location.href)) {
-        var htmlPath = window.VoxAudioExtractor.normalizeFsPath(window.location.href.split(/[?#]/)[0]);
-        if (htmlPath && path) extRoot = path.resolve(path.dirname(htmlPath), "..");
-      }
+    var extRoot = normalizeLocalPath(csInterface.getSystemPath(CSInterface.SystemPath.EXTENSION));
+    if (!extRoot && window.location && window.location.href && /^file:/i.test(window.location.href)) {
+      var htmlPath = normalizeLocalPath(window.location.href.split(/[?#]/)[0]);
+      if (htmlPath && path) extRoot = path.resolve(path.dirname(htmlPath), "..");
     }
     if (!extRoot) return "";
     var joined = path ? path.join(extRoot, "host", "hostscript.jsx") : (extRoot.replace(/[\\/]+$/, "") + "/host/hostscript.jsx");
     return joined.replace(/\\/g, "/");
   }
 
+  function collectPremiereBridgeDiagnostics(probeLabel, rawProbe) {
+    var hostDesc = getHostEnvSummary();
+    var apiVer = csInterface.getCurrentApiVersion();
+    var apiText = apiVer && typeof apiVer.major !== "undefined"
+      ? (apiVer.major + "." + (apiVer.minor || 0) + "." + (apiVer.micro || 0))
+      : "unknown";
+    var extPath = csInterface.getSystemPath(CSInterface.SystemPath.EXTENSION) || resolveHostScriptFilePath() || "";
+    var extId = csInterface.getExtensionID();
+
+    var voxInstalls = [];
+    var otherExts = [];
+    var logHighlights = [];
+    var latestLogFile = "";
+
+    if (fs && path && typeof process !== "undefined") {
+      try {
+        var cepRoots = [
+          process.env["ProgramFiles(x86)"] ? path.join(process.env["ProgramFiles(x86)"], "Common Files", "Adobe", "CEP", "extensions") : "",
+          process.env.ProgramFiles ? path.join(process.env.ProgramFiles, "Common Files", "Adobe", "CEP", "extensions") : "",
+          process.env.APPDATA ? path.join(process.env.APPDATA, "Adobe", "CEP", "extensions") : "",
+          process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, "Adobe", "CEP", "extensions") : ""
+        ];
+        cepRoots.forEach(function (root) {
+          if (!root || !fs.existsSync(root)) return;
+          try {
+            fs.readdirSync(root).forEach(function (entry) {
+              var full = path.join(root, entry);
+              if (/vox.*sinhala|com\.kxcore\.voxsinhala/i.test(entry)) {
+                voxInstalls.push(full);
+              } else {
+                otherExts.push(entry);
+              }
+            });
+          } catch (eDir) {}
+        });
+      } catch (eExtScan) {}
+
+      try {
+        var tempDirs = [
+          os ? os.tmpdir() : "",
+          process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, "Temp") : "",
+          process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, "Temp", "CSXS") : "",
+          process.env.APPDATA ? path.join(process.env.APPDATA, "Adobe", "CEP", "logs") : ""
+        ];
+        var candidateLogs = [];
+        tempDirs.forEach(function (dir) {
+          if (!dir || !fs.existsSync(dir)) return;
+          try {
+            fs.readdirSync(dir).forEach(function (name) {
+              if (/^CEP\d*-PPRO.*\.log$/i.test(name) || /voxsinhala/i.test(name)) {
+                var fp = path.join(dir, name);
+                try {
+                  var st = fs.statSync(fp);
+                  if (st.isFile()) {
+                    candidateLogs.push({ path: fp, mtimeMs: st.mtimeMs || 0 });
+                  }
+                } catch (eSt) {}
+              }
+            });
+          } catch (eLd) {}
+        });
+        candidateLogs.sort(function (a, b) { return b.mtimeMs - a.mtimeMs; });
+        if (candidateLogs.length > 0) {
+          latestLogFile = candidateLogs[0].path;
+          var logContent = fs.readFileSync(latestLogFile, "utf8");
+          var tailLines = logContent.split(/\r?\n/).slice(-120).filter(Boolean);
+          var matching = tailLines.filter(function (l) {
+            return /EvalScript|ExtendScript|ScriptPath|hostscript|ScCore|PlugPlug|ERROR|Exception/i.test(l);
+          });
+          logHighlights = (matching.length > 0 ? matching : tailLines).slice(-5);
+        }
+      } catch (eLog) {}
+    }
+
+    var notes = [];
+    if (voxInstalls.length > 1) {
+      notes.push("Multiple copies found (" + voxInstalls.length + "): run Uninstall_VoXSinhala_Clean.bat then reinstall cleanly.");
+    }
+    if (logHighlights.length > 0) {
+      var lastLog = logHighlights[logHighlights.length - 1];
+      if (lastLog.length > 140) lastLog = lastLog.slice(0, 140) + "...";
+      notes.push("CEP Log: " + lastLog);
+    }
+    if (notes.length === 0) {
+      notes.push("Ensure Premiere Pro has a project/sequence ready and restart Premiere after clean install (or click Copy Info to share diagnostics).");
+    }
+
+    var summary = "ExtendScript bridge failed (" + hostDesc + ", CEP " + apiText + ", " + probeLabel + " -> " +
+      formatRawExtendScriptPreview(rawProbe) + "). " + notes.join(" ");
+
+    var reportLines = [
+      "VoXSinhala Premiere Bridge Diagnostics",
+      "Host: " + hostDesc + " | CEP API: " + apiText + " | ExtID: " + extId,
+      "Extension Path: " + (extPath || "<unknown>"),
+      "Probe: " + probeLabel + " -> " + formatRawExtendScriptPreview(rawProbe),
+      "VoXSinhala Installs (" + voxInstalls.length + "): " + (voxInstalls.join(" ; ") || "<none>"),
+      "Other CEP Extensions (" + otherExts.length + "): " + (otherExts.slice(0, 12).join(", ") || "<none>"),
+      "Latest CEP Log: " + (latestLogFile || "<none found>")
+    ];
+    if (logHighlights.length > 0) {
+      reportLines.push("Recent CEP Log Lines:");
+      logHighlights.forEach(function (l) { reportLines.push("  " + l); });
+    }
+    bridgeState.fullReport = reportLines.join("\n");
+    return summary;
+  }
+
+  function loadHostScriptIntoEngine(callback) {
+    var jsxPath = resolveHostScriptFilePath();
+    if (!jsxPath) {
+      callback(false, "Could not locate host/hostscript.jsx inside extension directory.");
+      return;
+    }
+
+    // First try direct Node.js file read + evalScript (avoids Windows File() / $.evalFile path quirks)
+    if (fs) {
+      try {
+        var fsPath = path ? path.normalize(jsxPath) : jsxPath;
+        if (fs.existsSync(fsPath)) {
+          var jsxSource = fs.readFileSync(fsPath, "utf8").replace(/^\uFEFF/, "");
+          var directEval = jsxSource + '\n;(typeof voxGetSequenceContext === "function") ? "LOADED" : "NO_ENTRYPOINTS";';
+          csInterface.evalScript(directEval, function (directRaw) {
+            var directRes = typeof directRaw === "string" ? directRaw.trim() : "";
+            if (directRes === "LOADED") {
+              callback(true, "LOADED");
+              return;
+            }
+            // Fallback to $.evalFile inside IIFE to capture exact ExtendScript line error
+            var loaderScript = '(function(){ try { var f = new File("' + escapeForExtendScriptString(jsxPath) +
+              '"); if (!f.exists) { return "MISSING:" + f.fsName; } $.evalFile(f); return (typeof voxGetSequenceContext === "function") ? "LOADED" : "NO_ENTRYPOINTS"; } catch(e) { return "JSX_ERR:" + String(e) + (e && e.line ? " (line " + e.line + ")" : ""); } })()';
+            csInterface.evalScript(loaderScript, function (evalFileRaw) {
+              var evalFileRes = typeof evalFileRaw === "string" ? evalFileRaw.trim() : "";
+              if (evalFileRes === "LOADED") {
+                callback(true, "LOADED");
+              } else {
+                callback(false, "Failed to load hostscript.jsx (direct=" + formatRawExtendScriptPreview(directRaw) + ", evalFile=" + formatRawExtendScriptPreview(evalFileRaw) + ").");
+              }
+            });
+          });
+          return;
+        }
+      } catch (eRead) {}
+    }
+
+    var fallbackScript = '(function(){ try { var f = new File("' + escapeForExtendScriptString(jsxPath) +
+      '"); if (!f.exists) { return "MISSING:" + f.fsName; } $.evalFile(f); return (typeof voxGetSequenceContext === "function") ? "LOADED" : "NO_ENTRYPOINTS"; } catch(e) { return "JSX_ERR:" + String(e) + (e && e.line ? " (line " + e.line + ")" : ""); } })()';
+    csInterface.evalScript(fallbackScript, function (loadRaw) {
+      var loadRes = typeof loadRaw === "string" ? loadRaw.trim() : "";
+      if (loadRes === "LOADED") {
+        callback(true, "LOADED");
+      } else {
+        callback(false, "Failed to load hostscript.jsx (" + formatRawExtendScriptPreview(loadRaw) + ").");
+      }
+    });
+  }
+
   /**
-   * Executes ExtendScript and self-heals once via $.evalFile if <ScriptPath> wasn't loaded
-   * into Premiere Pro's shared ExtendScript engine yet. Never latches permanently or locks out UI.
+   * Executes ExtendScript and loads hostscript.jsx cleanly on demand if not yet defined
+   * in Premiere Pro's shared ExtendScript engine. Never loops or locks out UI.
    */
   function evalExtendScriptJson(callLabel, script, callback, forceReloadHost) {
     if (!window.__adobe_cep__) {
@@ -297,6 +460,7 @@
 
       if (!isEngineErr) {
         bridgeState.lastDiagnostic = "";
+        bridgeState.fullReport = "";
         finishWithResult(raw);
         return;
       }
@@ -316,66 +480,77 @@
       }
 
       bridgeState.selfHealAttempted = true;
-      var hostEnvDesc = getHostEnvSummary();
 
-      // Step 1: Safe IIFE probe to test if ExtendScript engine itself responds
-      csInterface.evalScript("(function(){ return String(1+1); })()", function (probeRaw) {
-        var probeTrimmed = typeof probeRaw === "string" ? probeRaw.trim() : "";
-        if (probeTrimmed !== "2") {
-          var diag = "Premiere Pro ExtendScript engine did not respond (" + hostEnvDesc +
-            ", raw: " + formatRawExtendScriptPreview(probeRaw) +
-            "). Ensure updated extension is installed and restart Premiere Pro.";
+      // Step 1: Bare expression probe (no IIFE / no return) to test if ExtendScript engine responds
+      csInterface.evalScript("1+1", function (bareRaw) {
+        var bareTrim = typeof bareRaw === "string" ? bareRaw.trim() : "";
+        if (bareTrim === "2") {
+          loadHostScriptIntoEngine(function (loadedOk, loadDiag) {
+            if (!loadedOk) {
+              bridgeState.lastDiagnostic = loadDiag;
+              if (typeof callback === "function") {
+                callback({ ok: false, bridgeUnavailable: true, rawResponse: loadDiag, error: loadDiag }, loadDiag);
+              }
+              return;
+            }
+            csInterface.evalScript(script, function (retryRaw) {
+              var retryTrim = typeof retryRaw === "string" ? retryRaw.trim() : "";
+              if (retryTrim === "EvalScript error." || retryTrim === "undefined" || retryTrim === "") {
+                var retryErr = "ExtendScript call " + callLabel + " failed (" + formatRawExtendScriptPreview(retryRaw) + ").";
+                bridgeState.lastDiagnostic = retryErr;
+                if (typeof callback === "function") {
+                  callback({ ok: false, bridgeUnavailable: true, rawResponse: retryTrim, error: retryErr }, retryRaw);
+                }
+                return;
+              }
+              bridgeState.lastDiagnostic = "";
+              bridgeState.fullReport = "";
+              finishWithResult(retryRaw);
+            });
+          });
+          return;
+        }
+
+        // Step 1b: Secondary IIFE probe + full CEP diagnostic inspection
+        csInterface.evalScript("(function(){ return String(1+1); })()", function (iifeRaw) {
+          var iifeTrim = typeof iifeRaw === "string" ? iifeRaw.trim() : "";
+          if (iifeTrim === "2") {
+            loadHostScriptIntoEngine(function (loadedOk, loadDiag) {
+              if (!loadedOk) {
+                bridgeState.lastDiagnostic = loadDiag;
+                if (typeof callback === "function") {
+                  callback({ ok: false, bridgeUnavailable: true, rawResponse: loadDiag, error: loadDiag }, loadDiag);
+                }
+                return;
+              }
+              csInterface.evalScript(script, function (retryRaw) {
+                var retryTrim = typeof retryRaw === "string" ? retryRaw.trim() : "";
+                if (retryTrim === "EvalScript error." || retryTrim === "undefined" || retryTrim === "") {
+                  var retryErr = "ExtendScript call " + callLabel + " failed (" + formatRawExtendScriptPreview(retryRaw) + ").";
+                  bridgeState.lastDiagnostic = retryErr;
+                  if (typeof callback === "function") {
+                    callback({ ok: false, bridgeUnavailable: true, rawResponse: retryTrim, error: retryErr }, retryRaw);
+                  }
+                  return;
+                }
+                bridgeState.lastDiagnostic = "";
+                bridgeState.fullReport = "";
+                finishWithResult(retryRaw);
+              });
+            });
+            return;
+          }
+
+          var diag = collectPremiereBridgeDiagnostics("1+1", bareRaw);
           bridgeState.lastDiagnostic = diag;
           if (typeof callback === "function") {
             callback({
               ok: false,
               bridgeUnavailable: true,
-              rawResponse: formatRawExtendScriptPreview(probeRaw),
+              rawResponse: formatRawExtendScriptPreview(bareRaw),
               error: diag
-            }, probeRaw);
+            }, bareRaw);
           }
-          return;
-        }
-
-        // Step 2: Engine IS alive; evaluate host/hostscript.jsx cleanly via IIFE-wrapped $.evalFile
-        var jsxPath = resolveHostScriptFilePath();
-        if (!jsxPath) {
-          var noPathErr = "Could not locate host/hostscript.jsx inside extension directory.";
-          bridgeState.lastDiagnostic = noPathErr;
-          if (typeof callback === "function") {
-            callback({ ok: false, bridgeUnavailable: true, error: noPathErr }, "");
-          }
-          return;
-        }
-
-        var loaderScript = '(function(){ try { var f = new File("' + escapeForExtendScriptString(jsxPath) +
-          '"); if (!f.exists) { return "MISSING:" + f.fsName; } $.evalFile(f); return (typeof voxGetSequenceContext === "function") ? "LOADED" : "NO_ENTRYPOINTS"; } catch(e) { return "JSX_ERR:" + String(e); } })()';
-
-        csInterface.evalScript(loaderScript, function (loadRaw) {
-          var loadRes = typeof loadRaw === "string" ? loadRaw.trim() : "";
-          if (loadRes !== "LOADED") {
-            var loadErr = "Failed to load hostscript.jsx (" + formatRawExtendScriptPreview(loadRaw) + ").";
-            bridgeState.lastDiagnostic = loadErr;
-            if (typeof callback === "function") {
-              callback({ ok: false, bridgeUnavailable: true, rawResponse: loadRes, error: loadErr }, loadRaw);
-            }
-            return;
-          }
-
-          // Step 3: Re-run original call now that hostscript.jsx is loaded
-          csInterface.evalScript(script, function (retryRaw) {
-            var retryTrim = typeof retryRaw === "string" ? retryRaw.trim() : "";
-            if (retryTrim === "EvalScript error." || retryTrim === "undefined" || retryTrim === "") {
-              var retryErr = "ExtendScript call " + callLabel + " failed (" + formatRawExtendScriptPreview(retryRaw) + ").";
-              bridgeState.lastDiagnostic = retryErr;
-              if (typeof callback === "function") {
-                callback({ ok: false, bridgeUnavailable: true, rawResponse: retryTrim, error: retryErr }, retryRaw);
-              }
-              return;
-            }
-            bridgeState.lastDiagnostic = "";
-            finishWithResult(retryRaw);
-          });
         });
       });
     });
@@ -659,6 +834,7 @@
     var dot = el("premiereHostDot");
     var label = el("premiereHostLabel");
     var detail = el("premiereTargetText");
+    var copyBtn = el("copyBridgeDiagBtn");
     if (!bar || !dot || !label || !detail) return;
 
     if (!window.__adobe_cep__) {
@@ -666,6 +842,7 @@
       dot.className = "host-dot offline";
       label.textContent = "Premiere CEP Not Detected";
       detail.textContent = "Open Window > Extensions > VoXසිංහල inside Adobe Premiere Pro.";
+      if (copyBtn) copyBtn.classList.add("hidden");
       return;
     }
 
@@ -680,17 +857,20 @@
           dot.className = "host-dot offline";
           label.textContent = "Premiere Bridge Error (" + getHostEnvSummary() + ")";
           detail.textContent = (ctx && ctx.error) || "Could not communicate with Premiere Pro ExtendScript.";
-          detail.title = detail.textContent;
+          detail.title = bridgeState.fullReport || detail.textContent;
+          if (copyBtn) copyBtn.classList.remove("hidden");
           if (announceInStatus) {
             setStatus(detail.textContent, 0, true);
           } else if (!bridgeState.startupRetryScheduled) {
             bridgeState.startupRetryScheduled = true;
             setTimeout(function () {
               inspectPremiereTarget(false, true);
-            }, 1200);
+            }, 1400);
           }
           return;
         }
+
+        if (copyBtn) copyBtn.classList.add("hidden");
 
         if (!ctx.ok) {
           bar.className = "premiere-target-bar warn";
@@ -1452,6 +1632,27 @@
     el("sourceSequenceBtn").addEventListener("click", function () { switchSourceMode("selected_sequence"); });
     el("sourceInOutBtn").addEventListener("click", function () { switchSourceMode("in_out_range"); });
     el("refreshPremiereBtn").addEventListener("click", function () { inspectPremiereTarget(true, true); });
+    if (el("copyBridgeDiagBtn")) {
+      el("copyBridgeDiagBtn").addEventListener("click", function () {
+        var text = bridgeState.fullReport || (el("premiereTargetText") ? el("premiereTargetText").textContent : "") || "";
+        if (!text) return;
+        if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+          navigator.clipboard.writeText(text).then(function () {
+            setStatus("Copied Premiere CEP bridge diagnostics to clipboard.", 0, false);
+          }, function () {
+            setStatus(text, 0, false);
+          });
+        } else {
+          var ta = document.createElement("textarea");
+          ta.value = text;
+          document.body.appendChild(ta);
+          ta.select();
+          try { document.execCommand("copy"); } catch (eCp) {}
+          document.body.removeChild(ta);
+          setStatus("Copied Premiere CEP bridge diagnostics to clipboard.", 0, false);
+        }
+      });
+    }
 
     if (el("scanFontsBtn")) {
       el("scanFontsBtn").addEventListener("click", function () { populateLocalPcFonts(true); });
@@ -1683,7 +1884,7 @@
     // Give Premiere Pro CEP PlugPlug host brief moment after DOMContentLoaded before initial probe
     setTimeout(function () {
       inspectPremiereTarget(false, false);
-    }, 250);
+    }, 650);
     window.addEventListener("focus", function () {
       inspectPremiereTarget(false, false);
     });
