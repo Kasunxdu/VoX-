@@ -35,7 +35,14 @@ if exist "!FFMPEG_EXE!" (
   echo [WARN] Could not auto-download ffmpeg.exe. Setup will still build, and PCs with ffmpeg in PATH will work.
 )
 
-REM 2. Locate Inno Setup 6 Compiler (ISCC.exe)
+REM 2. Verify required installer assets
+if not exist "!SCRIPT_DIR!Uninstall_VoXSinhala_Clean.bat" (
+  echo [ERROR] Missing required file: !SCRIPT_DIR!Uninstall_VoXSinhala_Clean.bat
+  pause
+  exit /b 1
+)
+
+REM 3. Locate Inno Setup 6 Compiler (ISCC.exe)
 set "ISCC_EXE="
 if defined ProgramFiles(x86) (
   if exist "%ProgramFiles(x86)%\Inno Setup 6\ISCC.exe" set "ISCC_EXE=%ProgramFiles(x86)%\Inno Setup 6\ISCC.exe"
@@ -58,7 +65,7 @@ if not defined ISCC_EXE (
   exit /b 1
 )
 
-REM 3. Compile Setup .exe
+REM 4. Compile Setup .exe
 echo [2/3] Compiling VoXSinhala_Setup.iss with Inno Setup...
 "!ISCC_EXE!" "!SCRIPT_DIR!VoXSinhala_Setup.iss"
 if errorlevel 1 (
@@ -71,4 +78,9 @@ echo.
 echo [3/3] SUCCESS! Installer created at:
 echo       !SCRIPT_DIR!output\VoXSinhala_by_kxcore_Setup.exe
 echo.
+echo   Clean Install: Automatically removes all older VoXSinhala builds ^& CEP caches before installing.
+echo   Official Uninstaller: Registered in Windows Apps ^& Features, Start Menu, and bundled as:
+echo       !SCRIPT_DIR!Uninstall_VoXSinhala_Clean.bat
+echo.
 pause
+
