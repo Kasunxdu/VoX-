@@ -1,8 +1,12 @@
 /**
  * VoXSinhala by kxcore - ExtendScript Host Bridge (ES3 Compatible)
- * Runs inside Adobe Premiere Pro's ExtendScript engine.
- * Pure ASCII source + guaranteed valid JSON string returns for CEP panel.
+ * Runs inside Adobe Premiere Pro's shared ExtendScript engine.
+ * Encapsulated inside $._VOX to avoid global namespace collisions; pure ASCII + JSON-only returns.
  */
+if (typeof $ === "undefined") {
+  $ = {};
+}
+$._VOX = (function () {
 
 function voxEscapeJsonString(str) {
   var s = String(str);
@@ -125,24 +129,6 @@ function voxJsonParse(str) {
   }
   return eval("(" + trimmed + ")");
 }
-
-try {
-  if (typeof $.global !== "undefined") {
-    if (typeof $.global.JSON === "undefined") {
-      $.global.JSON = {
-        stringify: voxJsonStringify,
-        parse: voxJsonParse
-      };
-    } else {
-      if (typeof $.global.JSON.stringify !== "function") {
-        $.global.JSON.stringify = voxJsonStringify;
-      }
-      if (typeof $.global.JSON.parse !== "function") {
-        $.global.JSON.parse = voxJsonParse;
-      }
-    }
-  }
-} catch (eJsonInit) {}
 
 var VOX_TICKS_PER_SEC = 254016000000;
 var VOX_INVALID_TICKS = "-101606400000000";
@@ -1203,4 +1189,37 @@ function voxApplyStyledMogrt(mogrtPath, segmentsJson, targetVideoTrackIndex) {
       error: "MOGRT apply error: " + String(err)
     });
   }
+}
+
+  return {
+    pingHost: voxPingHost,
+    getSequenceContext: voxGetSequenceContext,
+    getSequenceDisplayInfo: voxGetSequenceDisplayInfo,
+    clearAnimatedCaptions: voxClearAnimatedCaptions,
+    syncAnimatedCaptions: voxSyncAnimatedCaptions,
+    applyCaptionsToTimeline: voxApplyCaptionsToTimeline,
+    applyStyledMogrt: voxApplyStyledMogrt
+  };
+})();
+
+function voxPingHost() {
+  return $._VOX.pingHost();
+}
+function voxGetSequenceContext(sourceMode) {
+  return $._VOX.getSequenceContext(sourceMode);
+}
+function voxGetSequenceDisplayInfo() {
+  return $._VOX.getSequenceDisplayInfo();
+}
+function voxClearAnimatedCaptions() {
+  return $._VOX.clearAnimatedCaptions();
+}
+function voxSyncAnimatedCaptions(clipsJson) {
+  return $._VOX.syncAnimatedCaptions(clipsJson);
+}
+function voxApplyCaptionsToTimeline(srtFilePath, startOffsetSeconds, styleSummaryJson) {
+  return $._VOX.applyCaptionsToTimeline(srtFilePath, startOffsetSeconds, styleSummaryJson);
+}
+function voxApplyStyledMogrt(mogrtPath, segmentsJson, targetVideoTrackIndex) {
+  return $._VOX.applyStyledMogrt(mogrtPath, segmentsJson, targetVideoTrackIndex);
 }
