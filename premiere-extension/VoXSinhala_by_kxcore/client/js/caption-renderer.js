@@ -1,9 +1,8 @@
 /**
- * VoXසිංහල by kxcore — Native Canvas Caption Frame Renderer (CEP Chromium + Node.js)
- * Renders sequence-matched transparent RGBA PNG caption overlays using the exact
- * installed Windows PC / .ttf/.otf font, Sinhala/Tamil/English complex-script shaping,
- * stroke, outer glow, drop shadow, rounded base tint box, and word-level states
- * (Karaoke Glow, Box Highlight, Neon Edge, Typewriter, Emphasis Zoom).
+ * VoXසිංහල by kxcore — Shared Native Canvas Caption Renderer (CEP Chromium + Node.js)
+ * Powers BOTH:
+ *   1. Instant 60fps In-Panel Live Preview Monitor (with motion easing + word-level states)
+ *   2. Sequence-matched transparent RGBA PNG caption overlays synced to Premiere Pro's Timeline
  */
 (function () {
   var fs = typeof require === "function" ? require("fs") : null;
@@ -23,7 +22,7 @@
   }
 
   function drawRoundedRect(ctx, x, y, w, h, r) {
-    var radius = Math.min(r, w / 2, h / 2);
+    var radius = Math.max(0, Math.min(r, w / 2, h / 2));
     ctx.beginPath();
     ctx.moveTo(x + radius, y);
     ctx.lineTo(x + w - radius, y);
@@ -42,6 +41,25 @@
     return path.join(os.tmpdir(), "VoXSinhala_by_kxcore", "renders");
   }
 
+  function safeRemoveDirRecursive(dirPath) {
+    if (!fs || !dirPath || !fs.existsSync(dirPath)) return;
+    if (typeof fs.rmSync === "function") {
+      fs.rmSync(dirPath, { recursive: true, force: true });
+      return;
+    }
+    var entries = fs.readdirSync(dirPath);
+    entries.forEach(function (entry) {
+      var full = path.join(dirPath, entry);
+      var stat = fs.statSync(full);
+      if (stat.isDirectory()) {
+        safeRemoveDirRecursive(full);
+      } else {
+        fs.unlinkSync(full);
+      }
+    });
+    fs.rmdirSync(dirPath);
+  }
+
   function pruneOldBatches(rootDir, keepBatchName) {
     if (!fs || !path || !rootDir) return;
     try {
@@ -51,9 +69,9 @@
         if (name === keepBatchName) return;
         var full = path.join(rootDir, name);
         try {
-          fs.rmSync(full, { recursive: true, force: true });
+          safeRemoveDirRecursive(full);
         } catch (e) {
-          // Windows may still lock an active Premiere frame briefly; ignore safely
+          // Windows/Premiere may lock an active frame briefly; ignore safely
         }
       });
     } catch (e) {}
@@ -116,32 +134,37 @@
       }
     }
 
-    // Balance 2 lines cleanly if all words fit on 1 line only when user chose 2 lines & > 3 words?
-    // Keep natural wrap unless overflow, so 2-3 short words stay crisp on 1 line.
     return lines;
   }
 
-  function renderFrameToPngFile(canvas, ctx, frameOpts, outFilePath) {
+  /**
+   * Shared 2-pass Canvas renderer (background box + shadows/glows/strokes, then foreground fills).
+   * Used both for Live Preview Canvas and transparent PNG generation.
+   */
+  function drawCaptionFrame(canvas, ctx, frameOpts) {
     var W = canvas.width;
     var H = canvas.height;
     var scale = H / 1080;
-    var s = frameOpts.settings;
-    var words = frameOpts.words;
-    var activeWordIdx = frameOpts.activeWordIdx;
+    var s = frameOpts.settings || {};
+    var words = frameOpts.words || [];
+    var activeWordIdx = typeof frameOpts.activeWordIdx === "number" ? frameOpts.activeWordIdx : -1;
     var visibleCount = frameOpts.visibleCount;
-    var isBoxHighlight = frameOpts.isBoxHighlight;
-    var isEmphasisZoom = frameOpts.isEmphasisZoom;
+    var isBoxHighlight = Boolean(frameOpts.isBoxHighlight);
+    var isEmphasisZoom = Boolean(frameOpts.isEmphasisZoom);
+    var clearCanvas = frameOpts.clearCanvas !== false;
 
-    ctx.clearRect(0, 0, W, H);
+    if (clearCanvas) {
+      ctx.clearRect(0, 0, W, H);
+    }
 
     var drawWords = typeof visibleCount === "number" ? words.slice(0, visibleCount) : words;
     if (drawWords.length === 0) {
       return false;
     }
 
-    var fontSizePx = Math.max(16, Math.round((Number(s.fontSize) || 44) * scale * 1.35));
+    var fontSizePx = Math.max(12, Math.round((Number(s.fontSize) || 44) * scale * 1.35));
     var fontStack = "'" + String(s.fontFamily || "Nirmala UI").replace(/'/g, "\\'") +
-      "', 'Noto Sans Sinhala', 'Noto Sans Tamil', 'Nirmala UI', sans-serif";
+      "', 'Noto Sans Sinhala', 'Noto Sans Tamil', 'Nirmala UI', 'Segoe UI', sans-serif";
     ctx.font = "700 " + fontSizePx + "px " + fontStack;
     ctx.textBaseline = "middle";
 
@@ -150,7 +173,6 @@
     var lineHeight = Math.round(fontSizePx * 1.28);
     var spaceW = ctx.measureText(" ").width;
 
-    // Measure block bounds for Base Tint background
     var lineMetrics = lines.map(function (lineWords) {
       var width = 0;
       var items = lineWords.map(function (wObj, wi) {
@@ -182,6 +204,19 @@
       ? Math.min(W * 0.92 - maxLineWidth / 2, W - padX - 20 * scale - maxLineWidth / 2)
       : W / 2;
 
+    // Optional motion transform for Live Preview playback
+    var animScale = typeof frameOpts.previewScale === "number" ? frameOpts.previewScale : 1;
+    var animOffsetY = typeof frameOpts.previewOffsetY === "number" ? frameOpts.previewOffsetY : 0;
+    var animAlpha = typeof frameOpts.previewAlpha === "number" ? frameOpts.previewAlpha : 1;
+
+    ctx.save();
+    ctx.globalAlpha = Math.max(0, Math.min(1, animAlpha));
+    if (animScale !== 1 || animOffsetY !== 0) {
+      ctx.translate(alignXCenter, blockCenterY + animOffsetY * scale);
+      ctx.scale(animScale, animScale);
+      ctx.translate(-alignXCenter, -blockCenterY);
+    }
+
     // 1. Optional Base Tint Card
     if ((Number(s.baseTintOpacity) || 0) > 0) {
       ctx.save();
@@ -195,12 +230,13 @@
       ctx.restore();
     }
 
-    // 2. Render each line & word
     var strokePx = Math.max(0, (Number(s.strokeWidth) || 0) * scale * 1.45);
     var glowIntensity = Math.max(0, Math.min(100, Number(s.glowIntensity) || 0));
     var glowRadius = Math.max(0, Number(s.glowRadius) || 0) * scale * 1.25;
     var glowSpread = Math.max(0, Number(s.glowSpread) || 0);
 
+    // Flatten positioned words for clean 2-pass rendering (backdrop/stroke pass, then crisp fill pass)
+    var wordDraws = [];
     var runningWordIdx = 0;
     lineMetrics.forEach(function (lm, lineIdx) {
       var lineStartX = s.alignment === "left"
@@ -212,95 +248,112 @@
 
       lm.items.forEach(function (item) {
         var globalIdx = runningWordIdx++;
-        var isActive = activeWordIdx === globalIdx;
-        var wordX = lineStartX + item.offsetX;
-
-        ctx.save();
-        if (isActive && isEmphasisZoom) {
-          var wordCx = wordX + item.width / 2;
-          ctx.translate(wordCx, cy);
-          ctx.scale(1.13, 1.13);
-          ctx.translate(-wordCx, -cy);
-        }
-
-        // Solid Box Highlight Pill behind active word
-        if (isActive && isBoxHighlight) {
-          ctx.save();
-          ctx.fillStyle = s.highlightColor || "#2563EB";
-          var pillPadX = Math.round(10 * scale);
-          var pillPadY = Math.round(6 * scale);
-          drawRoundedRect(
-            ctx,
-            wordX - pillPadX,
-            cy - fontSizePx * 0.56 - pillPadY * 0.4,
-            item.width + pillPadX * 2,
-            fontSizePx * 1.12 + pillPadY * 0.8,
-            Math.round(10 * scale)
-          );
-          ctx.fill();
-          ctx.restore();
-        }
-
-        // Drop Shadow Pass
-        if (s.dropShadowEnabled) {
-          var rad = ((Number(s.shadowAngle) || 135) * Math.PI) / 180;
-          var dist = (Number(s.shadowDistance) || 0) * scale * 1.25;
-          ctx.save();
-          ctx.shadowColor = hexToRgba(s.shadowColor || "#000000", s.shadowOpacity);
-          ctx.shadowBlur = (Number(s.shadowBlur) || 0) * scale * 1.25;
-          ctx.shadowOffsetX = Math.cos(rad) * dist;
-          ctx.shadowOffsetY = Math.sin(rad) * dist;
-          ctx.fillStyle = (isActive && !isBoxHighlight)
-            ? (s.highlightColor || "#FACC15")
-            : (s.textColor || "#FFFFFF");
-          ctx.fillText(item.wordObj.word, wordX, cy);
-          ctx.restore();
-        }
-
-        // Glow Pass (stronger on active word when karaoke/glow-highlight, or ambient across text)
-        var applyGlow = glowIntensity > 0 && glowRadius > 0 && (isActive || activeWordIdx === -1 || s.animationStyle === "glow-highlight");
-        if (applyGlow) {
-          var effectiveAlpha = isActive ? glowIntensity : Math.round(glowIntensity * 0.35);
-          ctx.save();
-          ctx.shadowColor = hexToRgba(s.highlightColor || "#FACC15", effectiveAlpha);
-          ctx.shadowBlur = glowRadius + (glowSpread / 100) * (18 * scale);
-          ctx.shadowOffsetX = 0;
-          ctx.shadowOffsetY = 0;
-          ctx.fillStyle = (isActive && !isBoxHighlight)
-            ? (s.highlightColor || "#FACC15")
-            : (s.textColor || "#FFFFFF");
-          ctx.fillText(item.wordObj.word, wordX, cy);
-          ctx.restore();
-        }
-
-        // Stroke Outline Pass
-        if (strokePx > 0) {
-          ctx.lineJoin = "round";
-          ctx.miterLimit = 2;
-          ctx.lineWidth = strokePx * 2;
-          ctx.strokeStyle = s.strokeColor || "#000000";
-          ctx.strokeText(item.wordObj.word, wordX, cy);
-        }
-
-        // Crisp Foreground Fill Pass
-        ctx.fillStyle = isActive
-          ? (isBoxHighlight ? "#FFFFFF" : (s.highlightColor || "#FACC15"))
-          : (s.textColor || "#FFFFFF");
-        ctx.fillText(item.wordObj.word, wordX, cy);
-        ctx.restore();
+        wordDraws.push({
+          word: item.wordObj.word,
+          width: item.width,
+          x: lineStartX + item.offsetX,
+          y: cy,
+          isActive: activeWordIdx === globalIdx
+        });
       });
     });
 
+    // Pass 1: Box Highlight pills, Drop Shadows, Outer Glow, and Stroke outlines
+    wordDraws.forEach(function (wd) {
+      ctx.save();
+      if (wd.isActive && isEmphasisZoom) {
+        var wordCx = wd.x + wd.width / 2;
+        ctx.translate(wordCx, wd.y);
+        ctx.scale(1.13, 1.13);
+        ctx.translate(-wordCx, -wd.y);
+      }
+
+      if (wd.isActive && isBoxHighlight) {
+        ctx.save();
+        ctx.fillStyle = s.highlightColor || "#2563EB";
+        var pillPadX = Math.round(10 * scale);
+        var pillPadY = Math.round(6 * scale);
+        drawRoundedRect(
+          ctx,
+          wd.x - pillPadX,
+          wd.y - fontSizePx * 0.56 - pillPadY * 0.4,
+          wd.width + pillPadX * 2,
+          fontSizePx * 1.12 + pillPadY * 0.8,
+          Math.round(10 * scale)
+        );
+        ctx.fill();
+        ctx.restore();
+      }
+
+      if (s.dropShadowEnabled) {
+        var rad = ((Number(s.shadowAngle) || 135) * Math.PI) / 180;
+        var dist = (Number(s.shadowDistance) || 0) * scale * 1.25;
+        ctx.save();
+        ctx.shadowColor = hexToRgba(s.shadowColor || "#000000", s.shadowOpacity);
+        ctx.shadowBlur = (Number(s.shadowBlur) || 0) * scale * 1.25;
+        ctx.shadowOffsetX = Math.cos(rad) * dist;
+        ctx.shadowOffsetY = Math.sin(rad) * dist;
+        ctx.fillStyle = (wd.isActive && !isBoxHighlight)
+          ? (s.highlightColor || "#FACC15")
+          : (s.textColor || "#FFFFFF");
+        ctx.fillText(wd.word, wd.x, wd.y);
+        ctx.restore();
+      }
+
+      var applyGlow = glowIntensity > 0 && glowRadius > 0 && (wd.isActive || activeWordIdx === -1 || s.animationStyle === "glow-highlight");
+      if (applyGlow) {
+        var effectiveAlpha = wd.isActive ? glowIntensity : Math.round(glowIntensity * 0.35);
+        ctx.save();
+        ctx.shadowColor = hexToRgba(s.highlightColor || "#FACC15", effectiveAlpha);
+        ctx.shadowBlur = glowRadius + (glowSpread / 100) * (18 * scale);
+        ctx.shadowOffsetX = 0;
+        ctx.shadowOffsetY = 0;
+        ctx.fillStyle = (wd.isActive && !isBoxHighlight)
+          ? (s.highlightColor || "#FACC15")
+          : (s.textColor || "#FFFFFF");
+        ctx.fillText(wd.word, wd.x, wd.y);
+        ctx.restore();
+      }
+
+      if (strokePx > 0) {
+        ctx.lineJoin = "round";
+        ctx.miterLimit = 2;
+        ctx.lineWidth = strokePx * 2;
+        ctx.strokeStyle = s.strokeColor || "#000000";
+        ctx.strokeText(wd.word, wd.x, wd.y);
+      }
+      ctx.restore();
+    });
+
+    // Pass 2: Crisp Foreground Text Fill (never occluded by adjacent word strokes/shadows)
+    wordDraws.forEach(function (wd) {
+      ctx.save();
+      if (wd.isActive && isEmphasisZoom) {
+        var wordCx = wd.x + wd.width / 2;
+        ctx.translate(wordCx, wd.y);
+        ctx.scale(1.13, 1.13);
+        ctx.translate(-wordCx, -wd.y);
+      }
+      ctx.fillStyle = wd.isActive
+        ? (isBoxHighlight ? "#FFFFFF" : (s.highlightColor || "#FACC15"))
+        : (s.textColor || "#FFFFFF");
+      ctx.fillText(wd.word, wd.x, wd.y);
+      ctx.restore();
+    });
+
+    ctx.restore();
+    return true;
+  }
+
+  function renderFrameToPngFile(canvas, ctx, frameOpts, outFilePath) {
+    var ok = drawCaptionFrame(canvas, ctx, frameOpts);
+    if (!ok) return false;
     var dataUrl = canvas.toDataURL("image/png");
     var base64Data = dataUrl.replace(/^data:image\/png;base64,/, "");
     fs.writeFileSync(outFilePath, Buffer.from(base64Data, "base64"));
     return true;
   }
 
-  /**
-   * Renders all caption chunks (including word-level states when active) to transparent PNGs
-   * matched to the Premiere Pro sequence dimensions.
-   */
   function renderTimelineCaptionClips(options) {
     if (!fs || !path || !os) {
       throw new Error("Node.js fs/path/os required for timeline caption rendering.");
@@ -424,8 +477,12 @@
       }
     });
 
+    var manifestPath = path.join(batchDir, "sync_manifest.json");
+    fs.writeFileSync(manifestPath, JSON.stringify(clips), "utf8");
+
     return {
       batchDir: batchDir,
+      manifestPath: manifestPath,
       seqWidth: seqWidth,
       seqHeight: seqHeight,
       clips: clips
@@ -433,6 +490,8 @@
   }
 
   window.VoxCaptionRenderer = {
+    buildWordListForSegment: buildWordListForSegment,
+    drawCaptionFrame: drawCaptionFrame,
     renderTimelineCaptionClips: renderTimelineCaptionClips
   };
 })();

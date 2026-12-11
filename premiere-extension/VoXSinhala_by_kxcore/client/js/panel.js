@@ -119,6 +119,11 @@
     customPresets: [],
     lastPremiereCtx: null,
     localFontMap: {},
+    localMediaPath: "",
+    localMediaName: "",
+    previewTimeSec: 0.6,
+    previewPlaying: false,
+    previewAspect: "16:9",
     rawSegments: cloneSegmentList(DEFAULT_RAW_SAMPLES_BY_LANG.si),
     segments: []
   };
@@ -133,6 +138,8 @@
   var syncDebounceTimer = null;
   var isSyncingTimeline = false;
   var pendingResync = false;
+  var previewRafId = null;
+  var previewLastTickMs = 0;
 
   function rechunkSegments() {
     if (window.VoxGeminiService && typeof window.VoxGeminiService.chunkSegmentsByWordsPerGroup === "function") {
@@ -392,45 +399,38 @@
       return;
     }
 
-    // First try direct Node.js file read + evalScript (avoids Windows File() / $.evalFile path quirks)
-    if (fs) {
-      try {
-        var fsPath = path ? path.normalize(jsxPath) : jsxPath;
-        if (fs.existsSync(fsPath)) {
-          var jsxSource = fs.readFileSync(fsPath, "utf8").replace(/^\uFEFF/, "");
-          var directEval = jsxSource + '\n;(typeof voxGetSequenceContext === "function") ? "LOADED" : "NO_ENTRYPOINTS";';
-          csInterface.evalScript(directEval, function (directRaw) {
-            var directRes = typeof directRaw === "string" ? directRaw.trim() : "";
-            if (directRes === "LOADED") {
-              callback(true, "LOADED");
-              return;
-            }
-            // Fallback to $.evalFile inside IIFE to capture exact ExtendScript line error
-            var loaderScript = '(function(){ try { var f = new File("' + escapeForExtendScriptString(jsxPath) +
-              '"); if (!f.exists) { return "MISSING:" + f.fsName; } $.evalFile(f); return (typeof voxGetSequenceContext === "function") ? "LOADED" : "NO_ENTRYPOINTS"; } catch(e) { return "JSX_ERR:" + String(e) + (e && e.line ? " (line " + e.line + ")" : ""); } })()';
-            csInterface.evalScript(loaderScript, function (evalFileRaw) {
-              var evalFileRes = typeof evalFileRaw === "string" ? evalFileRaw.trim() : "";
-              if (evalFileRes === "LOADED") {
+    // Prefer native $.evalFile(f) so ExtendScript runs the file cleanly with exact line diagnostics
+    var loaderScript = '(function(){ try { var f = new File("' + escapeForExtendScriptString(jsxPath) +
+      '"); if (!f.exists) { return "MISSING:" + f.fsName; } $.evalFile(f); return (typeof voxGetSequenceContext === "function") ? "LOADED" : "NO_ENTRYPOINTS"; } catch(e) { return "JSX_ERR:" + String(e) + (e && e.line ? " (line " + e.line + ")" : ""); } })()';
+
+    csInterface.evalScript(loaderScript, function (evalFileRaw) {
+      var evalFileRes = typeof evalFileRaw === "string" ? evalFileRaw.trim() : "";
+      if (evalFileRes === "LOADED") {
+        callback(true, "LOADED");
+        return;
+      }
+
+      // Secondary fallback via Node.js fs read if File() path lookup missed
+      if (fs && /^MISSING:/i.test(evalFileRes)) {
+        try {
+          var fsPath = path ? path.normalize(jsxPath) : jsxPath;
+          if (fs.existsSync(fsPath)) {
+            var jsxSource = fs.readFileSync(fsPath, "utf8").replace(/^\uFEFF/, "");
+            var directEval = jsxSource + '\n;(typeof voxGetSequenceContext === "function") ? "LOADED" : "NO_ENTRYPOINTS";';
+            csInterface.evalScript(directEval, function (directRaw) {
+              var directRes = typeof directRaw === "string" ? directRaw.trim() : "";
+              if (directRes === "LOADED") {
                 callback(true, "LOADED");
               } else {
-                callback(false, "Failed to load hostscript.jsx (direct=" + formatRawExtendScriptPreview(directRaw) + ", evalFile=" + formatRawExtendScriptPreview(evalFileRaw) + ").");
+                callback(false, "Failed to load hostscript.jsx (evalFile=" + formatRawExtendScriptPreview(evalFileRaw) + ", direct=" + formatRawExtendScriptPreview(directRaw) + ").");
               }
             });
-          });
-          return;
-        }
-      } catch (eRead) {}
-    }
-
-    var fallbackScript = '(function(){ try { var f = new File("' + escapeForExtendScriptString(jsxPath) +
-      '"); if (!f.exists) { return "MISSING:" + f.fsName; } $.evalFile(f); return (typeof voxGetSequenceContext === "function") ? "LOADED" : "NO_ENTRYPOINTS"; } catch(e) { return "JSX_ERR:" + String(e) + (e && e.line ? " (line " + e.line + ")" : ""); } })()';
-    csInterface.evalScript(fallbackScript, function (loadRaw) {
-      var loadRes = typeof loadRaw === "string" ? loadRaw.trim() : "";
-      if (loadRes === "LOADED") {
-        callback(true, "LOADED");
-      } else {
-        callback(false, "Failed to load hostscript.jsx (" + formatRawExtendScriptPreview(loadRaw) + ").");
+            return;
+          }
+        } catch (eRead) {}
       }
+
+      callback(false, "Failed to load hostscript.jsx (" + formatRawExtendScriptPreview(evalFileRaw) + ").");
     });
   }
 
@@ -628,6 +628,13 @@
         return;
       }
 
+      if (info && info.frameWidth && info.frameHeight) {
+        var nextAspect = info.frameHeight > info.frameWidth ? "9:16" : "16:9";
+        if (state.previewAspect !== nextAspect) {
+          applyPreviewAspect(nextAspect);
+        }
+      }
+
       try {
         var renderRes = window.VoxCaptionRenderer.renderTimelineCaptionClips({
           segments: state.segments,
@@ -639,10 +646,15 @@
           seqHeight: info.frameHeight
         });
 
-        var escapedClipsJson = escapeForExtendScriptString(JSON.stringify(renderRes.clips));
+        var useFileSync = Boolean(renderRes.manifestPath);
+        var syncLabel = useFileSync ? "voxSyncAnimatedCaptionsFromFile" : "voxSyncAnimatedCaptions";
+        var syncCall = useFileSync
+          ? ('voxSyncAnimatedCaptionsFromFile("' + escapeForExtendScriptString(renderRes.manifestPath.replace(/\\/g, "/")) + '")')
+          : ('voxSyncAnimatedCaptions("' + escapeForExtendScriptString(JSON.stringify(renderRes.clips)) + '")');
+
         evalExtendScriptJson(
-          "voxSyncAnimatedCaptions",
-          'voxSyncAnimatedCaptions("' + escapedClipsJson + '")',
+          syncLabel,
+          syncCall,
           function (res) {
             try {
               if (res && res.ok) {
@@ -682,7 +694,202 @@
     });
   }
 
+  function getTotalCaptionDuration() {
+    if (!state.segments || state.segments.length === 0) return 5.0;
+    var offset = Number(state.settings.timingOffset) || 0;
+    var maxEnd = 1.0;
+    state.segments.forEach(function (seg) {
+      var e = (Number(seg.end) || 0) + offset;
+      if (e > maxEnd) maxEnd = e;
+    });
+    return maxEnd;
+  }
+
+  function applyPreviewAspect(aspect) {
+    state.previewAspect = aspect === "9:16" ? "9:16" : "16:9";
+    var wrap = el("previewStageWrap");
+    var canvas = el("livePreviewCanvas");
+    var sel = el("previewAspectSelect");
+    if (wrap) wrap.classList.toggle("portrait", state.previewAspect === "9:16");
+    if (sel) sel.value = state.previewAspect;
+    if (canvas) {
+      if (state.previewAspect === "9:16") {
+        canvas.width = 540;
+        canvas.height = 960;
+      } else {
+        canvas.width = 960;
+        canvas.height = 540;
+      }
+    }
+    renderLivePreviewAt(state.previewTimeSec);
+  }
+
+  function updatePreviewScrubBounds() {
+    var range = el("previewScrubRange");
+    if (!range) return;
+    var total = Math.max(1.0, getTotalCaptionDuration());
+    range.max = total.toFixed(2);
+    if (state.previewTimeSec > total) {
+      state.previewTimeSec = state.segments.length > 0
+        ? Math.max(0, (Number(state.segments[0].start) || 0) + (Number(state.settings.timingOffset) || 0) + 0.15)
+        : 0;
+    }
+    range.value = String(state.previewTimeSec.toFixed(2));
+  }
+
+  function renderLivePreviewAt(timeSec) {
+    var canvas = el("livePreviewCanvas");
+    if (!canvas || !window.VoxCaptionRenderer) return;
+    var ctx = canvas.getContext("2d");
+    if (!ctx) return;
+
+    var t = Math.max(0, Number(timeSec) || 0);
+    state.previewTimeSec = t;
+
+    var readout = el("previewTimeReadout");
+    if (readout) {
+      readout.textContent = formatShortTime(t);
+    }
+    var scrub = el("previewScrubRange");
+    if (scrub && document.activeElement !== scrub) {
+      scrub.value = String(t.toFixed(2));
+    }
+
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+    if (!state.segments || state.segments.length === 0) return;
+
+    var offset = Number(state.settings.timingOffset) || 0;
+    var activeSeg = null;
+    for (var i = 0; i < state.segments.length; i++) {
+      var s0 = Math.max(0, (Number(state.segments[i].start) || 0) + offset);
+      var e0 = Math.max(s0 + 0.2, (Number(state.segments[i].end) || (s0 + 1.0)) + offset);
+      if (t >= s0 && t <= e0) {
+        activeSeg = state.segments[i];
+        break;
+      }
+    }
+    if (!activeSeg && !state.previewPlaying) {
+      activeSeg = state.segments[0];
+    }
+    if (!activeSeg) return;
+
+    var segWords = window.VoxCaptionRenderer.buildWordListForSegment(activeSeg, state.cleanFillers, state.language);
+    if (segWords.length === 0) return;
+
+    var segStart = Math.max(0, (Number(activeSeg.start) || 0) + offset);
+    var segEnd = Math.max(segStart + 0.2, (Number(activeSeg.end) || (segStart + 1.0)) + offset);
+    var elapsed = Math.max(0, t - segStart);
+    var dur = Math.max(0.2, segEnd - segStart);
+
+    var isBoxHighlight = state.selectedPresetId === "box-highlight";
+    var isTypewriter = state.selectedPresetId === "typewriter";
+    var isEmphasisZoom = state.selectedPresetId === "emphasis-zoom";
+    var usesWordStates =
+      state.settings.animationStyle === "glow-highlight" ||
+      isBoxHighlight ||
+      isTypewriter ||
+      isEmphasisZoom;
+
+    var activeWordIdx = usesWordStates ? 0 : -1;
+    if (usesWordStates) {
+      for (var wi = 0; wi < segWords.length; wi++) {
+        var ws = (Number(segWords[wi].start) || segStart) + offset;
+        var we = (Number(segWords[wi].end) || segEnd) + offset;
+        if (t >= ws && t <= we) {
+          activeWordIdx = wi;
+          break;
+        }
+        if (t > we) {
+          activeWordIdx = wi;
+        }
+      }
+    }
+
+    var speed = Math.max(0.25, Math.min(3.0, Number(state.settings.animationSpeed) || 1.0));
+    var animStyle = state.settings.animationStyle || "none";
+    var previewScale = 1;
+    var previewOffsetY = 0;
+    var previewAlpha = 1;
+
+    if (animStyle === "pop") {
+      var p1 = Math.min(dur * 0.42, 0.11 / speed);
+      var p2 = Math.min(dur * 0.82, 0.22 / speed);
+      if (elapsed < p1 && p1 > 0) {
+        var k1 = elapsed / p1;
+        previewScale = 0.78 + (1.12 - 0.78) * k1;
+        previewAlpha = 0.35 + 0.65 * k1;
+      } else if (elapsed < p2 && p2 > p1) {
+        var k2 = (elapsed - p1) / (p2 - p1);
+        previewScale = 1.12 + (1.0 - 1.12) * k2;
+      }
+    } else if (animStyle === "slide") {
+      var sDur = Math.min(dur * 0.65, 0.22 / speed);
+      if (elapsed < sDur && sDur > 0) {
+        var ks = elapsed / sDur;
+        var eased = 1 - Math.pow(1 - ks, 2);
+        previewOffsetY = 38 * (1 - eased);
+        previewAlpha = 0.3 + 0.7 * eased;
+      }
+    } else if (animStyle === "fade") {
+      var fi = Math.min(dur * 0.35, 0.16 / speed);
+      var fo = Math.min(dur * 0.28, 0.14 / speed);
+      if (elapsed < fi && fi > 0) {
+        previewAlpha = 0.15 + 0.85 * (elapsed / fi);
+      } else if (t > segEnd - fo && fo > 0) {
+        previewAlpha = 0.15 + 0.85 * Math.max(0, (segEnd - t) / fo);
+      }
+    }
+
+    window.VoxCaptionRenderer.drawCaptionFrame(canvas, ctx, {
+      settings: state.settings,
+      words: segWords,
+      activeWordIdx: activeWordIdx,
+      visibleCount: isTypewriter ? (activeWordIdx + 1) : segWords.length,
+      isBoxHighlight: isBoxHighlight,
+      isEmphasisZoom: isEmphasisZoom,
+      previewScale: previewScale,
+      previewOffsetY: previewOffsetY,
+      previewAlpha: previewAlpha,
+      clearCanvas: false
+    });
+  }
+
+  function stopPreviewPlayback() {
+    state.previewPlaying = false;
+    if (previewRafId) {
+      cancelAnimationFrame(previewRafId);
+      previewRafId = null;
+    }
+    if (el("previewPlayBtn")) el("previewPlayBtn").textContent = "Play";
+  }
+
+  function togglePreviewPlayback() {
+    if (state.previewPlaying) {
+      stopPreviewPlayback();
+      renderLivePreviewAt(state.previewTimeSec);
+      return;
+    }
+    state.previewPlaying = true;
+    if (el("previewPlayBtn")) el("previewPlayBtn").textContent = "Pause";
+    previewLastTickMs = performance.now();
+
+    function step(nowMs) {
+      if (!state.previewPlaying) return;
+      var dt = Math.min(0.1, Math.max(0, (nowMs - previewLastTickMs) / 1000));
+      previewLastTickMs = nowMs;
+      var total = getTotalCaptionDuration();
+      var nextT = state.previewTimeSec + dt;
+      if (nextT > total + 0.15) nextT = 0;
+      renderLivePreviewAt(nextT);
+      previewRafId = requestAnimationFrame(step);
+    }
+
+    previewRafId = requestAnimationFrame(step);
+  }
+
   function scheduleLiveTimelineSync(delayMs) {
+    renderLivePreviewAt(state.previewTimeSec);
     if (!state.liveTimelineSync || !state.hasTimelineCaptions) return;
     if (!window.__adobe_cep__ || state.segments.length === 0) return;
 
@@ -837,11 +1044,22 @@
     var copyBtn = el("copyBridgeDiagBtn");
     if (!bar || !dot || !label || !detail) return;
 
+    if (state.sourceMode === "local_file") {
+      bar.className = state.localMediaPath ? "premiere-target-bar ok" : "premiere-target-bar warn";
+      dot.className = state.localMediaPath ? "host-dot online" : "host-dot warn";
+      label.textContent = "Local Media File Mode";
+      detail.textContent = state.localMediaPath
+        ? ("Ready: " + (state.localMediaName || state.localMediaPath))
+        : "Click 'Choose Video / Audio...' above to select a local media file.";
+      if (copyBtn) copyBtn.classList.add("hidden");
+      return;
+    }
+
     if (!window.__adobe_cep__) {
       bar.className = "premiere-target-bar warn";
       dot.className = "host-dot offline";
       label.textContent = "Premiere CEP Not Detected";
-      detail.textContent = "Open Window > Extensions > VoXසිංහල inside Adobe Premiere Pro.";
+      detail.textContent = "Open Window > Extensions > VoXසිංහල inside Adobe Premiere Pro (or switch to Local File).";
       if (copyBtn) copyBtn.classList.add("hidden");
       return;
     }
@@ -1038,6 +1256,8 @@
     if (!list) return;
     list.innerHTML = "";
     updateTranscriptActionButtons();
+    updatePreviewScrubBounds();
+    renderLivePreviewAt(state.previewTimeSec);
 
     if (state.segments.length === 0) {
       var emptyMsg = document.createElement("div");
@@ -1126,6 +1346,10 @@
         }
       }
 
+      textArea.addEventListener("focus", function () {
+        var offset = Number(state.settings.timingOffset) || 0;
+        renderLivePreviewAt(Math.max(0, (Number(state.segments[idx].start) || 0) + offset + 0.1));
+      });
       textArea.addEventListener("input", function () {
         state.segments[idx].text = textArea.value;
         state.segments[idx].words = [];
@@ -1482,6 +1706,30 @@
 
     var langName = (LANG_META[state.language] && LANG_META[state.language].label) || "Sinhala";
 
+    if (state.sourceMode === "local_file") {
+      if (!state.localMediaPath) {
+        setStatus("Choose a local video or audio file first.", 0, true);
+        return;
+      }
+      var startVal = Math.max(0, parseFloat(el("localStartSecInput") ? el("localStartSecInput").value : 0) || 0);
+      var durVal = Math.max(0, parseFloat(el("localDurSecInput") ? el("localDurSecInput").value : 0) || 0);
+      activeAbortController = new AbortController();
+      el("cancelBtn").disabled = false;
+      el("generateBtn").disabled = true;
+      await processAudioExtractionQueue(
+        [{
+          label: state.localMediaName || "Local File",
+          mediaPath: state.localMediaPath,
+          startSec: startVal,
+          durationSec: durVal,
+          timelineOffsetSec: 0
+        }],
+        cfg,
+        langName
+      );
+      return;
+    }
+
     activeAbortController = new AbortController();
     el("cancelBtn").disabled = false;
     el("generateBtn").disabled = true;
@@ -1599,11 +1847,52 @@
     setStatus("Saved custom preset: " + name, 0, false);
   }
 
+  function setSelectedLocalMedia(filePath) {
+    if (!filePath) return;
+    var norm = normalizeLocalPath(filePath);
+    state.localMediaPath = norm;
+    state.localMediaName = path ? path.basename(norm) : norm;
+    if (el("localFileNameText")) {
+      el("localFileNameText").textContent = state.localMediaName;
+      el("localFileNameText").title = norm;
+    }
+    inspectPremiereTarget(false, false);
+    setStatus("Selected local media: " + state.localMediaName, 0, false);
+  }
+
+  function pickLocalMediaFile() {
+    if (window.cep && window.cep.fs && typeof window.cep.fs.showOpenDialogEx === "function") {
+      try {
+        var dlg = window.cep.fs.showOpenDialogEx(
+          false,
+          false,
+          "Choose Video or Audio File",
+          "",
+          ["mp4", "mov", "mkv", "avi", "m4v", "mp3", "wav", "m4a", "aac", "flac"]
+        );
+        if (dlg && dlg.err === 0 && dlg.data && dlg.data.length > 0 && dlg.data[0]) {
+          setSelectedLocalMedia(dlg.data[0]);
+          return;
+        }
+        if (dlg && dlg.err === 0) return;
+      } catch (e) {}
+    }
+    if (el("localFileInput")) {
+      el("localFileInput").click();
+    }
+  }
+
   function switchSourceMode(nextMode) {
     state.sourceMode = nextMode;
     el("sourceSelectedBtn").classList.toggle("active", nextMode === "selected_clips");
     el("sourceSequenceBtn").classList.toggle("active", nextMode === "selected_sequence");
     el("sourceInOutBtn").classList.toggle("active", nextMode === "in_out_range");
+    if (el("sourceLocalFileBtn")) {
+      el("sourceLocalFileBtn").classList.toggle("active", nextMode === "local_file");
+    }
+    if (el("localFilePanel")) {
+      el("localFilePanel").classList.toggle("hidden", nextMode !== "local_file");
+    }
     inspectPremiereTarget(true);
   }
 
@@ -1623,6 +1912,8 @@
     renderCustomPresets();
     syncControlsFromState();
     switchLanguage(state.language);
+    updatePreviewScrubBounds();
+    renderLivePreviewAt(state.previewTimeSec);
 
     el("langSinhalaBtn").addEventListener("click", function () { switchLanguage("si"); });
     el("langEnglishBtn").addEventListener("click", function () { switchLanguage("en"); });
@@ -1631,6 +1922,35 @@
     el("sourceSelectedBtn").addEventListener("click", function () { switchSourceMode("selected_clips"); });
     el("sourceSequenceBtn").addEventListener("click", function () { switchSourceMode("selected_sequence"); });
     el("sourceInOutBtn").addEventListener("click", function () { switchSourceMode("in_out_range"); });
+    if (el("sourceLocalFileBtn")) {
+      el("sourceLocalFileBtn").addEventListener("click", function () { switchSourceMode("local_file"); });
+    }
+    if (el("chooseLocalFileBtn")) {
+      el("chooseLocalFileBtn").addEventListener("click", pickLocalMediaFile);
+    }
+    if (el("localFileInput")) {
+      el("localFileInput").addEventListener("change", function (e) {
+        var file = e.target.files && e.target.files[0];
+        if (file && file.path) {
+          setSelectedLocalMedia(file.path);
+        }
+        e.target.value = "";
+      });
+    }
+    if (el("previewPlayBtn")) {
+      el("previewPlayBtn").addEventListener("click", togglePreviewPlayback);
+    }
+    if (el("previewScrubRange")) {
+      el("previewScrubRange").addEventListener("input", function (e) {
+        if (state.previewPlaying) stopPreviewPlayback();
+        renderLivePreviewAt(parseFloat(e.target.value) || 0);
+      });
+    }
+    if (el("previewAspectSelect")) {
+      el("previewAspectSelect").addEventListener("change", function (e) {
+        applyPreviewAspect(e.target.value);
+      });
+    }
     el("refreshPremiereBtn").addEventListener("click", function () { inspectPremiereTarget(true, true); });
     if (el("copyBridgeDiagBtn")) {
       el("copyBridgeDiagBtn").addEventListener("click", function () {
@@ -1887,6 +2207,9 @@
     }, 650);
     window.addEventListener("focus", function () {
       inspectPremiereTarget(false, false);
+    });
+    window.addEventListener("vox-font-loaded", function () {
+      renderLivePreviewAt(state.previewTimeSec);
     });
     csInterface.addEventListener("com.adobe.csxs.events.SequenceSelectionChanged", function () {
       inspectPremiereTarget(false, false);

@@ -38,10 +38,24 @@
             </div>
           </div>
 
-          <div class="segmented">
+          <div class="segmented segmented-4">
             <button id="sourceSelectedBtn" type="button" class="active">Selected Clips</button>
-            <button id="sourceSequenceBtn" type="button">Selected Sequence</button>
-            <button id="sourceInOutBtn" type="button">In-Out Range</button>
+            <button id="sourceSequenceBtn" type="button">Sequence</button>
+            <button id="sourceInOutBtn" type="button">In-Out</button>
+            <button id="sourceLocalFileBtn" type="button">Local File</button>
+          </div>
+
+          <!-- Local File Picker (shown when Local File source is selected) -->
+          <div id="localFilePanel" class="local-file-box hidden">
+            <div style="display:flex;align-items:center;gap:6px;">
+              <button id="chooseLocalFileBtn" type="button" class="btn btn-xs">Choose Video / Audio...</button>
+              <span id="localFileNameText" class="target-detail" style="flex:1;">No file chosen (MP4, MOV, WAV, MP3...)</span>
+              <input id="localFileInput" type="file" accept="video/*,audio/*,.mp4,.mov,.mkv,.avi,.mp3,.wav,.m4a,.aac" style="display:none;" />
+            </div>
+            <div style="display:flex;gap:6px;align-items:center;">
+              <div class="field-inline" style="flex:1;"><span class="inline-label">Start(s)</span><input id="localStartSecInput" type="number" min="0" step="0.5" value="0" /></div>
+              <div class="field-inline" style="flex:1;"><span class="inline-label">Dur(0=Full)</span><input id="localDurSecInput" type="number" min="0" step="1" value="0" /></div>
+            </div>
           </div>
 
           <!-- Live Premiere Pro Target & Connection Readout -->
@@ -74,6 +88,27 @@
           </div>
           <div class="progress-track"><div id="progressFill" class="progress-fill"></div></div>
           <div id="statusText" class="status-text">Ready — audio-only extraction enabled.</div>
+        </div>
+      </details>
+
+      <!-- Live Real-Time Caption Preview Monitor -->
+      <details class="pr-section" open>
+        <summary>
+          <span>Live Caption Preview</span>
+          <span id="previewTimeReadout" class="summary-hint">00:00.0</span>
+        </summary>
+        <div class="pr-section-body">
+          <div id="previewStageWrap" class="preview-stage-wrap">
+            <canvas id="livePreviewCanvas" width="960" height="540" class="preview-canvas"></canvas>
+          </div>
+          <div class="preview-controls-row">
+            <button id="previewPlayBtn" type="button" class="btn btn-xs">Play</button>
+            <input id="previewScrubRange" type="range" min="0" max="6.4" step="0.02" value="0.6" style="flex:1;" />
+            <select id="previewAspectSelect" style="width:auto;padding:2px 6px;font-size:10px;">
+              <option value="16:9">16:9</option>
+              <option value="9:16">9:16</option>
+            </select>
+          </div>
         </div>
       </details>
 

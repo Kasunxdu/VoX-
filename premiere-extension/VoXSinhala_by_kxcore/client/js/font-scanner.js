@@ -202,10 +202,15 @@
         styleTag.id = "vox-local-font-faces";
         document.head.appendChild(styleTag);
       }
-      var safeUrl = "file:///" + filePath.replace(/\\/g, "/").replace(/"/g, "%22");
+      var safeUrl = "file:///" + encodeURI(filePath.replace(/\\/g, "/")).replace(/#/g, "%23").replace(/"/g, "%22");
       var safeFamily = family.replace(/"/g, '\\"');
       styleTag.textContent += '\n@font-face { font-family: "' + safeFamily + '"; src: url("' + safeUrl + '"); }\n';
       injectedStyles[family] = true;
+      if (document.fonts && typeof document.fonts.load === "function") {
+        document.fonts.load('700 24px "' + safeFamily + '"').then(function () {
+          window.dispatchEvent(new CustomEvent("vox-font-loaded", { detail: family }));
+        })["catch"](function () {});
+      }
     } catch (e) {}
   }
 

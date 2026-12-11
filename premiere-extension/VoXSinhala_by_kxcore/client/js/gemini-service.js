@@ -217,8 +217,8 @@
         }
       );
 
-      req.setTimeout(90000, function () {
-        req.destroy(new Error("Gemini API request timed out after 90s."));
+      req.setTimeout(120000, function () {
+        req.destroy(new Error("Gemini API request timed out after 120s."));
       });
 
       req.on("error", function (err) {
@@ -254,7 +254,7 @@
 
     var response = await httpsPostJson(endpoint, {
       contents: [{ parts: [{ text: "Reply with OK only." }] }],
-      generationConfig: { maxOutputTokens: 8 }
+      generationConfig: { maxOutputTokens: 128 }
     });
 
     var text = response && response.candidates && response.candidates[0] &&
